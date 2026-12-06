@@ -28,7 +28,7 @@ parser.add_argument(
     "--parent-pid",
     type=int,
     default=None,
-    help="Exit automatically if this parent launcher PID terminates",
+    help="Exit automatically if this PID terminates (Linux launcher; on Windows use --stop-file / --watch-process)",
 )
 parser.add_argument(
     "--watch-process",
@@ -40,6 +40,9 @@ args = parser.parse_args()
 running = True
 rpc = None
 target_seen = False
+WATCH_INTERVAL = 2.0  # seconds between process-list scans (tasklist is expensive)
+_last_watch_check = 0.0
+_last_watch_alive = False
 
 
 def cleanup_rpc():
@@ -123,7 +126,7 @@ def is_process_running(proc_name):
 
 
 def should_stop():
-    global target_seen
+    global target_seen, _last_watch_check, _last_watch_alive
     if not running:
         return True
     if args.stop_file and os.path.exists(args.stop_file):
@@ -131,7 +134,11 @@ def should_stop():
     if args.parent_pid and not is_pid_alive(args.parent_pid):
         return True
     if args.watch_process:
-        alive = is_process_running(args.watch_process)
+        now = time.monotonic()
+        if now - _last_watch_check >= WATCH_INTERVAL:
+            _last_watch_alive = is_process_running(args.watch_process)
+            _last_watch_check = now
+        alive = _last_watch_alive
         if alive:
             target_seen = True
         elif target_seen:
