@@ -254,14 +254,7 @@ case "$GPU_VENDOR" in
     ;;
 esac
 
-PV_RW="$(larp_collect_pv_paths \
-  "$REPO_ROOT" \
-  "$GAME_DIR" \
-  "$LARP_LINUX_DATA" \
-  "$LARP_LINUX_CACHE" \
-  "$WINEPREFIX" \
-  "$LARP_LINUX_DLSS_DIR" \
-  "${dlss_symlinks[@]}")"
+PV_RW="$(larp_collect_pv_paths   "$REPO_ROOT"   "$GAME_DIR"   "$LARP_LINUX_DATA"   "$LARP_LINUX_CACHE"   "$WINEPREFIX"   "$LARP_LINUX_DLSS_DIR"   "${dlss_symlinks[@]}")"
 if [[ -n "$PV_RW" ]]; then
   export PRESSURE_VESSEL_FILESYSTEMS_RW="$PV_RW"
 fi
@@ -330,8 +323,13 @@ EOF
 TAIL_PID=""
 RPC_PID=""
 cleanup() {
-  if [[ -n "$RPC_PID" ]]; then
-    kill "$RPC_PID" 2>/dev/null || true
+  if [[ -n "$RPC_PID" ]] && kill -0 "$RPC_PID" 2>/dev/null; then
+    kill -TERM "$RPC_PID" 2>/dev/null || true
+    for _ in {1..30}; do
+      kill -0 "$RPC_PID" 2>/dev/null || break
+      sleep 0.1
+    done
+    kill -KILL "$RPC_PID" 2>/dev/null || true
     wait "$RPC_PID" 2>/dev/null || true
   fi
   if [[ -n "$TAIL_PID" ]]; then
@@ -356,7 +354,7 @@ if [[ "$DRY_RUN" -eq 0 && -n "$RPC_SCRIPT" ]] && command -v python3 >/dev/null 2
       RPC_PROFILE="Series S Profile"
     fi
   done
-  python3 "$RPC_SCRIPT" --profile "$RPC_PROFILE" &
+  python3 "$RPC_SCRIPT" --profile "$RPC_PROFILE" --parent-pid "$$" &
   RPC_PID=$!
 fi
 
