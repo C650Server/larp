@@ -5,7 +5,7 @@ Lightweight, resilient Discord Rich Presence integration for **larp CNF** on bot
 When the game starts, it connects to Discord Desktop via local IPC, displays the game title, custom cover artwork, elapsed playtime timer, and active console profile (`Series S Profile` or `Series X Profile`).
 
 - **Mid-Session Discord Restarts:** Automatically catches IPC socket drops or Discord Desktop restarts during gameplay, closes the stale socket, and reconnects cleanly while preserving the original session start timestamp.
-- **Graceful Shutdown & Cleanup:** Uses a cross-platform stop-flag sentinel (`--stop-file`), POSIX signal handlers (`SIGTERM`, `SIGINT`, `SIGBREAK`), and a parent-PID watchdog (`--parent-pid`) so `rpc.clear()` and `rpc.close()` execute cleanly before exiting, backed by a bounded 3-second force-kill fallback.
+- **Graceful Shutdown & Cleanup:** Uses a cross-platform stop-flag sentinel (`--stop-file`), POSIX signal handlers (`SIGTERM`, `SIGINT`, `SIGBREAK`), and a watchdog (`--parent-pid` on Linux, `--watch-process larp.exe` on Windows) so `rpc.clear()` and `rpc.close()` execute cleanly before exiting, backed by a bounded 3-second force-kill fallback.
 
 ## Requirements
 
@@ -31,7 +31,9 @@ Larp/
 
 ## Windows Setup (`.cmd` Launchers)
 
-Update `series-s.cmd` and `series-x.cmd` so each launcher resolves the actual `python.exe` executable (avoiding short-lived `py.exe` launcher stub PIDs), passes `--stop-file` and `--parent-pid`, and waits up to 3 seconds for `Discord_RPC.py` to execute `rpc.clear()` / `rpc.close()` before falling back to `Stop-Process -Force`.
+Use the `series-s.cmd` / `series-x.cmd` files in this folder. Each launcher resolves the actual `python.exe` (avoiding short-lived `py.exe` stub PIDs), starts `Discord_RPC.py` hidden with `--stop-file` and `--watch-process larp.exe`, and after the game exits waits up to 3 seconds for `rpc.clear()` / `rpc.close()` before falling back to `Stop-Process -Force`.
+
+> **Why no `--parent-pid` on Windows?** The launcher cannot cheaply learn its own PID, and `$PID` inside the `powershell -Command` that starts the helper is that short-lived PowerShell's PID. The helper would see a dead PID and exit immediately. The stop file plus `--watch-process larp.exe` cover shutdown instead.
 
 ### `series-s.cmd`
 
@@ -41,7 +43,7 @@ setlocal
 set "RPC_STOP=%TEMP%\larp-rpc-stop-%RANDOM%-%RANDOM%.flag"
 if exist "%RPC_STOP%" del /f /q "%RPC_STOP%" >nul 2>&1
 
-for /f "usebackq delims=" %%i in (`powershell -NoProfile -Command "$pyExe = $null; if (Get-Command python -ErrorAction SilentlyContinue) { $pyExe = (Get-Command python).Source } elseif (Get-Command py -ErrorAction SilentlyContinue) { $pyExe = (& py -3 -c 'import sys; print(sys.executable)' 2>$null) }; if ($pyExe -and (Test-Path $pyExe)) { $p = Start-Process -FilePath $pyExe -ArgumentList @('%~dp0Discord_RPC.py', '--profile', 'Series S Profile', '--stop-file', '%RPC_STOP%', '--parent-pid', $PID) -WindowStyle Hidden -PassThru -ErrorAction SilentlyContinue; if ($p) { $p.Id } }"`) do set "RPC_PID=%%i"
+for /f "usebackq delims=" %%i in (`powershell -NoProfile -Command "$pyExe = $null; if (Get-Command python -ErrorAction SilentlyContinue) { $pyExe = (Get-Command python).Source } elseif (Get-Command py -ErrorAction SilentlyContinue) { $pyExe = (& py -3 -c 'import sys; print(sys.executable)' 2>$null) }; if ($pyExe -and (Test-Path $pyExe)) { $p = Start-Process -FilePath $pyExe -ArgumentList @('%~dp0Discord_RPC.py', '--profile', 'Series S Profile', '--stop-file', '%RPC_STOP%', '--watch-process', 'larp.exe') -WindowStyle Hidden -PassThru -ErrorAction SilentlyContinue; if ($p) { $p.Id } }"`) do set "RPC_PID=%%i"
 
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0bin\launch.ps1" -SeriesS %*
 
@@ -55,32 +57,25 @@ pause
 
 ### `series-x.cmd`
 
+Identical to `series-s.cmd` except for `'Series X Profile'` and the launch line, which has no `-SeriesS`:
+
 ```bat
-@echo off
-setlocal
-set "RPC_STOP=%TEMP%\larp-rpc-stop-%RANDOM%-%RANDOM%.flag"
-if exist "%RPC_STOP%" del /f /q "%RPC_STOP%" >nul 2>&1
-
-for /f "usebackq delims=" %%i in (`powershell -NoProfile -Command "$pyExe = $null; if (Get-Command python -ErrorAction SilentlyContinue) { $pyExe = (Get-Command python).Source } elseif (Get-Command py -ErrorAction SilentlyContinue) { $pyExe = (& py -3 -c 'import sys; print(sys.executable)' 2>$null) }; if ($pyExe -and (Test-Path $pyExe)) { $p = Start-Process -FilePath $pyExe -ArgumentList @('%~dp0Discord_RPC.py', '--profile', 'Series X Profile', '--stop-file', '%RPC_STOP%', '--parent-pid', $PID) -WindowStyle Hidden -PassThru -ErrorAction SilentlyContinue; if ($p) { $p.Id } }"`) do set "RPC_PID=%%i"
-
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0bin\launch.ps1" %*
-
-if defined RPC_PID (
-    type nul > "%RPC_STOP%" 2>nul
-    powershell -NoProfile -Command "$p = Get-Process -Id %RPC_PID% -ErrorAction SilentlyContinue; if ($p -and -not $p.WaitForExit(3000)) { Stop-Process -Id %RPC_PID% -Force -ErrorAction SilentlyContinue }"
-)
-if exist "%RPC_STOP%" del /f /q "%RPC_STOP%" >nul 2>&1
-pause
 ```
 
 ## Linux Setup (`linux/run.sh`)
 
-Hook `Discord_RPC.py` into the `cleanup()` trap inside `linux/run.sh` so it launches automatically with `./linux/run.sh`, passes `--parent-pid "$$"`, sends `SIGTERM` for graceful `rpc.clear()` / `rpc.close()` cleanup, and enforces a 3-second bounded `SIGKILL` fallback:
+This folder deliberately does **not** ship a copy of `linux/run.sh`; a copy would go stale as the real launcher changes. Add the three small hooks below to the `linux/run.sh` of your release instead. They assume the launcher's existing `SCRIPT_DIR`, `REPO_ROOT`, `DRY_RUN`, `PASS_ARGS`, `TAIL_PID` and `cleanup()` trap.
+
+**1.** Next to `TAIL_PID=""`, declare the PID variable:
 
 ```bash
-TAIL_PID=""
 RPC_PID=""
-cleanup() {
+```
+
+**2.** At the top of `cleanup()`, stop the helper with `SIGTERM` (so it runs `rpc.clear()` / `rpc.close()`) and a bounded 3-second `SIGKILL` fallback:
+
+```bash
   if [[ -n "$RPC_PID" ]] && kill -0 "$RPC_PID" 2>/dev/null; then
     kill -TERM "$RPC_PID" 2>/dev/null || true
     for _ in {1..30}; do
@@ -90,14 +85,11 @@ cleanup() {
     kill -KILL "$RPC_PID" 2>/dev/null || true
     wait "$RPC_PID" 2>/dev/null || true
   fi
-  if [[ -n "$TAIL_PID" ]]; then
-    kill "$TAIL_PID" 2>/dev/null || true
-    wait "$TAIL_PID" 2>/dev/null || true
-  fi
-  rm -f "$BATCH_FILE"
-}
-trap cleanup EXIT
+```
 
+**3.** After the `trap cleanup EXIT` line and before `umu-run`, start the helper. `"$$"` is the `run.sh` shell, which waits for the game, so `--parent-pid` is correct here:
+
+```bash
 RPC_SCRIPT=""
 if [[ -f "$REPO_ROOT/Discord_RPC.py" ]]; then
   RPC_SCRIPT="$REPO_ROOT/Discord_RPC.py"
