@@ -1545,6 +1545,19 @@ impl Module {
         }
         modes
     }
+
+    #[cfg(test)]
+    pub(crate) fn block_barrier_modes(&self, block: usize) -> Vec<u64> {
+        let mut modes = Vec::new();
+        for &i in &self.blocks[block].body {
+            if let Op::Call(f, args) = &self.insts[i as usize].op
+                && let Some(mode) = self.barrier_mode(*f, args)
+            {
+                modes.push(mode);
+            }
+        }
+        modes
+    }
 }
 
 #[cfg(test)]
@@ -1655,5 +1668,123 @@ mod barrier_opt_tests {
         fence_only.m.terminate(b, Term::Ret);
         fence_only.m.optimise(BARRIERS);
         assert_eq!(fence_only.m.barrier_modes(), vec![8]);
+    }
+
+    #[test]
+    fn mixed_barrier_modes_across_loop_backedge_preserve_fences() {
+        // Multi-block loop with a back-edge (entry -> header -> latch -> header, header -> exit)
+        // exercising mixed barrier mode bits:
+        //   1 = group sync, 2 = UAV group fence, 4 = device/global fence, 8 = TGSM fence.
+        // Under full ALL | BARRIERS:
+        // - header's leading B(11) must not be absorbed by entry's B(15) across the loop header.
+        // - header's middle B(11) between LDS loads has UAV bit 2, so it must not be dropped as RAR.
+        // - header's intra-block TGSM-only B(9) bounded by B(11)..B(13) is the only barrier dropped there.
+        // - latch's device fence-only B(4), B(11), and TailBeforeRet B(9) before the back-edge
+        //   must all stay (back-edge != Term::Ret).
+        // - exit's UAV B(11) and device B(13) before Term::Ret must stay while trailing B(9) drops.
+        let mut s = Shader::new(false);
+        s.lds_dwords = 4;
+        let entry = s.entry;
+        let header = s.m.new_block();
+        let latch = s.m.new_block();
+        let exit = s.m.new_block();
+
+        let lds = s.lds();
+        let zero = s.m.i32(0);
+        let one = s.m.i32(1);
+        let four = s.m.i32(4);
+        let undef = s.m.undef(s.t.i32);
+        let mask = s.m.i8(1);
+        let align = s.m.i32(4);
+        let void = s.t.void;
+        let i32t = s.t.i32;
+
+        let p0 = s.m.element(entry, lds, zero);
+        let p1 = s.m.element(entry, lds, one);
+        let uav = s.root_uav_handle(0);
+        let limit = s.op(entry, "threadIdInGroup.i32", Attr::ReadNone, i32t, 95, &[zero]);
+        s.m.store(entry, p0, zero);
+        emit_barrier(&mut s, entry, 15);
+        s.m.terminate(entry, Term::Br(header));
+
+        let iter = s.m.phi(header, i32t);
+        emit_barrier(&mut s, header, 11);
+        let x = s.m.load(header, p0);
+        emit_barrier(&mut s, header, 11);
+        let y = s.m.load(header, p1);
+        emit_barrier(&mut s, header, 9);
+        let z = s.m.load(header, p0);
+        emit_barrier(&mut s, header, 13);
+        let cond = s.m.cmp(header, pred::IULT, iter, limit);
+        s.m.terminate(header, Term::CondBr(cond, latch, exit));
+
+        let xy = s.m.bin(latch, Bin::Add, x, y);
+        let sum = s.m.bin(latch, Bin::Add, xy, z);
+        s.op(latch, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, zero, undef, sum, undef, undef, undef, mask, align]);
+        emit_barrier(&mut s, latch, 4);
+        s.m.store(latch, p0, sum);
+        emit_barrier(&mut s, latch, 11);
+        let a = s.m.load(latch, p0);
+        emit_barrier(&mut s, latch, 9);
+        let b_val = s.m.load(latch, p1);
+        let out2 = s.m.bin(latch, Bin::Add, a, b_val);
+        s.op(latch, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, four, undef, out2, undef, undef, undef, mask, align]);
+        let next = s.m.bin(latch, Bin::Add, iter, one);
+        s.m.terminate(latch, Term::Br(header));
+        s.m.set_phi(iter, vec![(zero, entry), (next, latch)]);
+
+        let out = s.m.bin(exit, Bin::Add, x, y);
+        s.op(exit, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, zero, undef, out, undef, undef, undef, mask, align]);
+        emit_barrier(&mut s, exit, 11);
+        emit_barrier(&mut s, exit, 13);
+        emit_barrier(&mut s, exit, 9);
+        s.m.terminate(exit, Term::Ret);
+
+        s.m.optimise(ALL | BARRIERS);
+        assert_eq!(s.m.block_barrier_modes(entry), vec![15]);
+        assert_eq!(s.m.block_barrier_modes(header), vec![11, 11, 13]);
+        assert_eq!(s.m.block_barrier_modes(latch), vec![4, 11, 9]);
+        assert_eq!(s.m.block_barrier_modes(exit), vec![11, 13]);
+
+        // Direct back-edge dead-tail negative check: trailing B(9) before a back-edge CondBr
+        // must stay (it synchronizes LDS writes for the next loop iteration), and post-loop
+        // device fence B(13) before Term::Ret must stay.
+        let mut tail_loop = Shader::new(false);
+        tail_loop.lds_dwords = 4;
+        let t_entry = tail_loop.entry;
+        let t_loop = tail_loop.m.new_block();
+        let t_exit = tail_loop.m.new_block();
+        let t_lds = tail_loop.lds();
+        let t_zero = tail_loop.m.i32(0);
+        let t_one = tail_loop.m.i32(1);
+        let t_undef = tail_loop.m.undef(tail_loop.t.i32);
+        let t_mask = tail_loop.m.i8(1);
+        let t_align = tail_loop.m.i32(4);
+        let t_void = tail_loop.t.void;
+        let t_i32 = tail_loop.t.i32;
+        let t_p0 = tail_loop.m.element(t_entry, t_lds, t_zero);
+        let t_uav = tail_loop.root_uav_handle(0);
+        let t_limit = tail_loop.op(t_entry, "threadIdInGroup.i32", Attr::ReadNone, t_i32, 95, &[t_zero]);
+        tail_loop.m.store(t_entry, t_p0, t_zero);
+        tail_loop.m.terminate(t_entry, Term::Br(t_loop));
+
+        let t_iter = tail_loop.m.phi(t_loop, t_i32);
+        let t_v = tail_loop.m.load(t_loop, t_p0);
+        let t_next = tail_loop.m.bin(t_loop, Bin::Add, t_iter, t_one);
+        let t_sum = tail_loop.m.bin(t_loop, Bin::Add, t_v, t_next);
+        tail_loop.m.store(t_loop, t_p0, t_sum);
+        emit_barrier(&mut tail_loop, t_loop, 9);
+        let t_cond = tail_loop.m.cmp(t_loop, pred::IULT, t_next, t_limit);
+        tail_loop.m.terminate(t_loop, Term::CondBr(t_cond, t_loop, t_exit));
+        tail_loop.m.set_phi(t_iter, vec![(t_zero, t_entry), (t_next, t_loop)]);
+
+        let t_final = tail_loop.m.load(t_exit, t_p0);
+        tail_loop.op(t_exit, "rawBufferStore.i32", Attr::NoUnwind, t_void, 140, &[t_uav, t_zero, t_undef, t_final, t_undef, t_undef, t_undef, t_mask, t_align]);
+        emit_barrier(&mut tail_loop, t_exit, 13);
+        tail_loop.m.terminate(t_exit, Term::Ret);
+
+        tail_loop.m.optimise(ALL | BARRIERS);
+        assert_eq!(tail_loop.m.block_barrier_modes(t_loop), vec![9]);
+        assert_eq!(tail_loop.m.block_barrier_modes(t_exit), vec![13]);
     }
 }
