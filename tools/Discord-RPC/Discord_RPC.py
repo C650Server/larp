@@ -2,6 +2,7 @@
 import argparse
 import os
 import signal
+import subprocess
 import sys
 import time
 
@@ -29,10 +30,16 @@ parser.add_argument(
     default=None,
     help="Exit automatically if this parent launcher PID terminates",
 )
+parser.add_argument(
+    "--watch-process",
+    default=None,
+    help="Exit automatically once this target process name starts and later exits",
+)
 args = parser.parse_args()
 
 running = True
 rpc = None
+target_seen = False
 
 
 def cleanup_rpc():
@@ -80,13 +87,55 @@ def is_pid_alive(pid):
             return True
 
 
+def is_process_running(proc_name):
+    target = proc_name.lower()
+    if os.name == "nt":
+        try:
+            out = subprocess.check_output(
+                ["tasklist", "/FI", f"IMAGENAME eq {proc_name}", "/NH"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                creationflags=0x08000000,  # CREATE_NO_WINDOW
+            )
+            return target in out.lower()
+        except Exception:
+            return True
+    else:
+        my_pid = str(os.getpid())
+        try:
+            for entry in os.listdir("/proc"):
+                if not entry.isdigit() or entry == my_pid:
+                    continue
+                try:
+                    with open(f"/proc/{entry}/cmdline", "rb") as f:
+                        raw_args = f.read().split(b"\x00")
+                    for arg in raw_args:
+                        if not arg or arg.startswith(b"-"):
+                            continue
+                        token = arg.decode("utf-8", "ignore").replace("\\", "/").lower()
+                        if os.path.basename(token) == target:
+                            return True
+                except OSError:
+                    continue
+            return False
+        except Exception:
+            return True
+
+
 def should_stop():
+    global target_seen
     if not running:
         return True
     if args.stop_file and os.path.exists(args.stop_file):
         return True
     if args.parent_pid and not is_pid_alive(args.parent_pid):
         return True
+    if args.watch_process:
+        alive = is_process_running(args.watch_process)
+        if alive:
+            target_seen = True
+        elif target_seen:
+            return True
     return False
 
 
