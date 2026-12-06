@@ -3452,7 +3452,7 @@ void comp_main()
         uint _15444 = min(asuint(asfloat(_54.Load<uint>((_165 >> 2u) * 4 + 0))), NULL_SLOT);
         uint _15460 = (asuint(asfloat(heap_srv_raw(_15444).Load<uint>(shifted(_15444, (min((_215 + 52u), 2147483584u) >> 2u) * 4 + 0)))) >> 16u) & 511u;
         bool _15465 = ((_15376 >> 21u) & 1u) != 0u;
-        if (WaveIsFirstLane())
+        if (0u == gl_LocalInvocationIndex)
         {
             heap_rwtex2d_float(_15434)[uint2(_270, _271)] = asfloat((_15428 ? 2u : 0u) | (_306 & 16u)).x;
         }
