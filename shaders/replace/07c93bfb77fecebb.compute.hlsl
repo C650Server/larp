@@ -3487,11 +3487,16 @@ void comp_main()
             _13667 = (asuint(table_cbv(asuint(asfloat(_54.Load<uint>((min((((_119 + 5824u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 13u)).y != 0u) ? 4294967295u : 0u;
         }
         uint4 _13674 = WaveActiveBallot(4294967295u == _13667);
-        uint _13675 = _13674.x;
+        uint _13675 = _13674.x | _13674.y;
         bool _13676 = _150 >= 32u;
+        bool _single_wave = WaveGetLaneCount() >= 64u;
         if (WaveIsFirstLane())
         {
-            _gs_tile_ballot[_13676 ? 1u : 0u] = _13675;
+            _gs_tile_ballot[(_single_wave || !_13676) ? 0u : 1u] = _13675;
+            if (_single_wave)
+            {
+                _gs_tile_ballot[1u] = 0u;
+            }
         }
         GroupMemoryBarrierWithGroupSync();
         bool _13684 = (_gs_tile_ballot[0u] | _gs_tile_ballot[1u]) != 0u;
@@ -3935,7 +3940,8 @@ void comp_main()
         float _w_min_14836 = WaveActiveMin(asfloat((((-1000.0f) < _13599) || ((-1000.0f) > _13599)) ? asuint(((_13625 == 0.0f) || (_14822 == 0.0f)) ? 0.0f : _14827) : 1176256512u));
         if (WaveIsFirstLane())
         {
-            uint _wave_idx = _13676 ? 1u : 0u;
+            bool _single_wave_r = WaveGetLaneCount() >= 64u;
+            uint _wave_idx = (_single_wave_r || !_13676) ? 0u : 1u;
             _gs_min_14790[_wave_idx] = _w_min_14790;
             _gs_max_14790[_wave_idx] = _w_max_14790;
             _gs_min_14767[_wave_idx] = _w_min_14767;
@@ -3943,6 +3949,16 @@ void comp_main()
             _gs_sum_14769[_wave_idx] = _w_sum_14769;
             _gs_sum_sq[_wave_idx] = _w_sum_sq;
             _gs_min_14836[_wave_idx] = _w_min_14836;
+            if (_single_wave_r)
+            {
+                _gs_min_14790[1u] = _w_min_14790;
+                _gs_max_14790[1u] = _w_max_14790;
+                _gs_min_14767[1u] = _w_min_14767;
+                _gs_max_14767[1u] = _w_max_14767;
+                _gs_sum_14769[1u] = 0.0f;
+                _gs_sum_sq[1u] = 0.0f;
+                _gs_min_14836[1u] = _w_min_14836;
+            }
         }
         GroupMemoryBarrierWithGroupSync();
         bool _14804 = min(_gs_min_14790[0u], _gs_min_14790[1u]) == max(_gs_max_14790[0u], _gs_max_14790[1u]);
