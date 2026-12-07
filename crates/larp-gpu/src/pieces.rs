@@ -112,7 +112,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -436,23 +436,26 @@ struct ShadowSlot {
 /// - Within an epoch, `large` (256 MiB) slots are write-once and remain installed
 ///   for the full lifetime of that epoch (`Rest::Own` buffers have `large == false`
 ///   and are never stored in [`LOCAL_SHADOWS`]).
+/// - [`LOCAL_SHADOWS`] holds only `Weak<Shadow>` references, so an idle worker
+///   thread never pins an old 256 MiB buffer after [`open`] drops the previous
+///   epoch's strong `Arc<Shadow>` entries.
 /// - Readers load `epoch = SHADOWS_EPOCH.load(Ordering::Acquire)` before consulting
-///   [`LOCAL_SHADOWS`]: a mismatch clears all cached `Arc<Shadow>` slots before
-///   lookup, and on a TLS miss the reader re-checks `SHADOWS_EPOCH` (`Acquire`)
-///   before populating `LOCAL_SHADOWS` so a slot fetched before a concurrent
-///   [`open`] can never be stored under the new epoch.
+///   [`LOCAL_SHADOWS`]: a mismatch clears all cached slots before lookup, and on
+///   a TLS miss the reader re-checks `SHADOWS_EPOCH` (`Acquire`) before storing a
+///   downgraded `Weak<Shadow>` so a slot fetched before a concurrent [`open`] can
+///   never be cached under the new epoch.
 static SHADOWS_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 /// The host copy object of each slot (an own buffer's in each of its
 /// slots), read at every bind without the state's lock.
 static SHADOWS: RwLock<Vec<Option<ShadowSlot>>> = RwLock::new(Vec::new());
 
-struct LocalShadows {
+struct LocalShadows<T = Shadow> {
     epoch: u64,
-    slots: Vec<Option<Arc<Shadow>>>,
+    slots: Vec<Option<Weak<T>>>,
 }
 
-impl LocalShadows {
+impl<T> LocalShadows<T> {
     const fn new() -> Self {
         Self {
             epoch: 0,
@@ -460,16 +463,16 @@ impl LocalShadows {
         }
     }
 
-    fn get_or_reset(&mut self, epoch: u64, slot: usize) -> Option<Arc<Shadow>> {
+    fn get_or_reset(&mut self, epoch: u64, slot: usize) -> Option<Arc<T>> {
         if self.epoch != epoch {
             self.slots.clear();
             self.epoch = epoch;
             return None;
         }
-        self.slots.get(slot).and_then(|s| s.as_ref()).cloned()
+        self.slots.get(slot).and_then(|s| s.as_ref()).and_then(Weak::upgrade)
     }
 
-    fn store(&mut self, epoch: u64, slot: usize, shadow: Arc<Shadow>) {
+    fn store(&mut self, epoch: u64, slot: usize, shadow: &Arc<T>) {
         if self.epoch != epoch {
             self.slots.clear();
             self.epoch = epoch;
@@ -477,7 +480,7 @@ impl LocalShadows {
         if self.slots.len() <= slot {
             self.slots.resize(slot + 1, None);
         }
-        self.slots[slot] = Some(shadow);
+        self.slots[slot] = Some(Arc::downgrade(shadow));
     }
 }
 
@@ -1150,7 +1153,7 @@ pub(crate) fn answer(address: u64) -> Option<Arc<Shadow>> {
             if entry.large && SHADOWS_EPOCH.load(Ordering::Acquire) == epoch {
                 let _ = LOCAL_SHADOWS.try_with(|cell| {
                     if let Ok(mut local) = cell.try_borrow_mut() {
-                        local.store(epoch, slot, entry.shadow.clone());
+                        local.store(epoch, slot, &entry.shadow);
                     }
                 });
             }
@@ -1908,12 +1911,66 @@ mod tests {
 
     #[test]
     fn local_shadows_epoch_mismatch_clears_stale_slots() {
-        let mut local = LocalShadows::new();
-        local.epoch = 1;
-        local.slots.resize(4, None);
-        assert!(local.get_or_reset(2, 0).is_none());
+        let mut local: LocalShadows<u32> = LocalShadows::new();
+        let live = Arc::new(42u32);
+        local.store(1, 2, &live);
+        assert_eq!(local.get_or_reset(1, 2).as_deref(), Some(&42));
+        assert!(local.get_or_reset(2, 2).is_none());
         assert!(local.slots.is_empty());
         assert_eq!(local.epoch, 2);
+    }
+
+    #[test]
+    fn local_shadows_idle_worker_does_not_pin_dropped_epoch_shadow() {
+        use std::sync::Barrier;
+
+        struct DropWatch(Arc<AtomicBool>);
+        impl Drop for DropWatch {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let global_slot = Arc::new(Mutex::new(Some(Arc::new(DropWatch(Arc::clone(&dropped))))));
+        let cached_ready = Arc::new(Barrier::new(2));
+        let allow_exit = Arc::new(Barrier::new(2));
+
+        let worker = {
+            let global_slot = Arc::clone(&global_slot);
+            let cached_ready = Arc::clone(&cached_ready);
+            let allow_exit = Arc::clone(&allow_exit);
+            std::thread::spawn(move || {
+                let mut local: LocalShadows<DropWatch> = LocalShadows::new();
+                {
+                    let guard = global_slot.lock().unwrap();
+                    let s = guard.as_ref().unwrap();
+                    local.store(1, 0, s);
+                    assert!(local.get_or_reset(1, 0).is_some());
+                }
+                // Signal main thread that slot 0 is cached in this worker's TLS,
+                // then remain idle with `local` still alive (no further lookup).
+                cached_ready.wait();
+                allow_exit.wait();
+                // Even within the same epoch, upgrading the Weak returns None once
+                // the global strong Arc was dropped.
+                assert!(local.get_or_reset(1, 0).is_none());
+            })
+        };
+
+        cached_ready.wait();
+        assert!(!dropped.load(Ordering::Acquire));
+
+        // Simulate `open()` replacing/dropping the global `SHADOWS` table while
+        // the worker thread stays idle and never calls `answer()` again.
+        *global_slot.lock().unwrap() = None;
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "idle worker's LocalShadows pinned dropped epoch shadow"
+        );
+
+        allow_exit.wait();
+        worker.join().unwrap();
     }
 
     #[test]
