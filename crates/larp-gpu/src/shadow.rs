@@ -3418,6 +3418,12 @@ impl Buffers {
     fn index(&self) -> &BufferIndex {
         self.index.get_or_init(|| BufferIndex::of(&self.map))
     }
+
+    /// Invalidates the lazy segment-tree index after a structural map change
+    /// (key insertion/removal or `Entry::end` change).
+    fn invalidate_index(&mut self) {
+        self.index = std::sync::OnceLock::new();
+    }
 }
 
 impl std::ops::Deref for Buffers {
@@ -3528,19 +3534,39 @@ impl BufferIndex {
         let below = self.keys.partition_point(|key| key.0 < end);
         self.max_end(0, below) > start
     }
+
+    #[cfg(test)]
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.keys.capacity() * std::mem::size_of::<(u64, usize)>()
+            + self.ends.capacity() * std::mem::size_of::<u64>()
+    }
 }
 
 fn buffers() -> std::sync::RwLockReadGuard<'static, Buffers> {
     BUFFERS.read().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Write lock for structural changes (key insert/remove or `Entry::end`
+/// change): bumps [`OPENED`] and invalidates the segment-tree index so the
+/// next read rebuilds it.
 fn buffers_mut() -> std::sync::RwLockWriteGuard<'static, Buffers> {
     let mut map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
     // Under the lock, before anything changes: an answer a thread kept
     // ([`Kept`]) is given no more, and the segment tree index is rebuilt on
     // the next read.
     OPENED.fetch_add(1, Ordering::Release);
-    map.index = std::sync::OnceLock::new();
+    map.invalidate_index();
+    map
+}
+
+/// Write lock for metadata-only updates (`Entry::shadow` / `Entry::upload`)
+/// that never add/remove keys or alter `Entry::end`: bumps [`OPENED`] so
+/// thread-local [`Kept`] caches refresh, while preserving [`BufferIndex`]
+/// without forcing an O(n) rebuild under the write lock.
+fn buffers_mut_entries() -> std::sync::RwLockWriteGuard<'static, Buffers> {
+    let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+    OPENED.fetch_add(1, Ordering::Release);
     map
 }
 
@@ -3843,7 +3869,7 @@ pub(crate) fn taken_written(start: u64) -> Option<bool> {
         return Some(true);
     }
     let shadow = {
-        let mut map = buffers_mut();
+        let mut map = buffers_mut_entries();
         let entry = map.range_mut((start, 0)..=(start, usize::MAX)).map(|(_, e)| e).find(|e| e.taken)?;
         match &entry.shadow {
             Some(shadow) if shadow.taken => shadow.clone(),
@@ -3863,7 +3889,7 @@ pub(crate) fn taken_written(start: u64) -> Option<bool> {
 /// not yet. True if it went up now.
 pub(crate) fn readback_written(start: u64) -> bool {
     let shadow = {
-        let mut map = buffers_mut();
+        let mut map = buffers_mut_entries();
         let Some(entry) = map.range_mut((start, 0)..=(start, usize::MAX)).map(|(_, e)| e).find(|e| e.taken) else {
             return false;
         };
@@ -4666,9 +4692,11 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         // Whether no upload memory could be made for its first upload: it
         // is stored without one.
         let mut no_memory = false;
-        // Stored under the write lock, the entry found again.
+        // Stored under the write lock, the entry found again. Keys and
+        // `Entry::end` are unchanged here, so `BufferIndex` stays valid and
+        // `holding(&map, ...)` avoids an O(n) rebuild under the write lock.
         loop {
-            let mut map = buffers_mut();
+            let mut map = buffers_mut_entries();
             let entry = match holding(&map, address, end) {
                 Some(k) if k == key => map.get_mut(&key).filter(|e| seen.holds(e)),
                 _ => None,
@@ -5434,6 +5462,226 @@ mod buffer_index_tests {
                 assert_eq!(idx.find(addr, end), oracle_find(&map, addr, end));
                 assert_eq!(idx.find_span(addr, end), oracle_find_span(&map, addr, end));
                 assert_eq!(idx.meets_range(addr, end), oracle_meets(&map, addr, end));
+            }
+        }
+    }
+
+    #[test]
+    fn metadata_updates_preserve_index_and_structural_changes_rebuild_it() {
+        let mut buffers = super::Buffers::new();
+        buffers.insert((0x1000, 1), entry(0x5000));
+        buffers.insert((0x2000, 2), entry(0x2800));
+
+        let ptr_before = std::ptr::from_ref(buffers.index());
+        assert_eq!(buffers.index().find(0x3000, 0x3100), Some((0x1000, 1)));
+
+        // Non-structural metadata change (as in `buffers_mut_entries`):
+        // index pointer stays identical with zero rebuild.
+        buffers.get_mut(&(0x2000, 2)).unwrap().upload = true;
+        let ptr_after_meta = std::ptr::from_ref(buffers.index());
+        assert_eq!(ptr_before, ptr_after_meta);
+
+        // Structural change (insert + invalidate_index): rebuilds cleanly.
+        buffers.invalidate_index();
+        buffers.insert((0x2900, 3), entry(0x3200));
+        assert_eq!(buffers.index().find(0x3000, 0x3100), Some((0x2900, 3)));
+    }
+
+    /// Mixed register/remove + lookup workload benchmark showing exact
+    /// retained memory overhead and the reads-per-write crossover point
+    /// between the old `.take(64)` reverse scan, unbounded reverse scan, and
+    /// `Buffers` (`OnceLock<BufferIndex>`).
+    ///
+    /// Run in release mode:
+    /// `cargo test --release -p larp-gpu buffer_index_tests::benchmark_mixed_mutation_and_lookup_crossover -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_mixed_mutation_and_lookup_crossover() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn old_take64_find_span(
+            map: &BTreeMap<(u64, usize), Entry>,
+            address: u64,
+            end: u64,
+        ) -> Option<((u64, usize), u64, u64)> {
+            let mut from = None;
+            let mut passed = 0u64;
+            for (k, e) in map.range(..=(address, usize::MAX)).rev().take(64) {
+                let from = *from.get_or_insert(k.0);
+                if e.end >= end {
+                    let until = map
+                        .range((
+                            std::ops::Bound::Excluded((address, usize::MAX)),
+                            std::ops::Bound::Unbounded,
+                        ))
+                        .next()
+                        .map_or(u64::MAX, |(k, _)| k.0);
+                    return Some((*k, from.max(passed), until));
+                }
+                passed = passed.max(e.end);
+            }
+            None
+        }
+
+        // Report retained memory across powers of two and worst-case +1 sizes.
+        eprintln!("=== BufferIndex retained memory overhead ===");
+        for n in [64usize, 65, 256, 257, 1024, 1025, 4096, 4097] {
+            let mut map = BTreeMap::new();
+            for i in 0..n {
+                let start = 0x1000_0000 + (i as u64) * 0x1000;
+                map.insert((start, i + 1), entry(start + 0x800));
+            }
+            let idx = BufferIndex::of(&map);
+            let bytes = idx.retained_bytes();
+            eprintln!(
+                "n={n:4}  size={:4}  retained={:7} B  ({:.2} B/entry)",
+                idx.size,
+                bytes,
+                bytes as f64 / n as f64
+            );
+        }
+
+        // Two query mixes:
+        // - "shallow": disjoint buffers + hits on immediate predecessor (best case for old reverse scan)
+        // - "nested/miss": large enclosing arena + many small inner buffers & misses (walks up to 64 entries)
+        for &(workload, nested) in &[("shallow-hit", false), ("nested-64-and-miss", true)] {
+            eprintln!("\n=== Mixed write/read benchmark ({workload}) ===");
+            eprintln!(
+                "{:>5} {:>12} {:>12} {:>12} {:>12} {:>10}",
+                "n", "reads/write", "old_t64(ns)", "full_rev(ns)", "index(ns)", "t64/index"
+            );
+            for &n in &[64usize, 256, 1024, 4096] {
+                let mut seed = 0xD1B5_4A32_D192_ED03u64 ^ (n as u64);
+                let mut next = || {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed
+                };
+
+                let build_map = || {
+                    let mut map = BTreeMap::new();
+                    if nested {
+                        // Enclosing arena spanning the whole range.
+                        map.insert((0x1000_0000, 1), entry(0x1000_0000 + (n as u64 + 64) * 0x1000));
+                    }
+                    for i in 0..n {
+                        let start = 0x1000_1000 + (i as u64) * 0x1000;
+                        let len = if nested { 0x400 } else { 0xC00 };
+                        map.insert((start, i + 2), entry(start + len));
+                    }
+                    map
+                };
+
+                let queries: Vec<(u64, u64)> = (0..4096)
+                    .map(|_| {
+                        let slot = (next() % n as u64) as u64;
+                        let base = 0x1000_1000 + slot * 0x1000;
+                        if nested {
+                            // Half queries land in gaps (hit enclosing arena after walking nested entries),
+                            // half miss past the end.
+                            if next() & 1 == 0 {
+                                (base + 0x600, base + 0x700)
+                            } else {
+                                (base + 0x500, base + 0x900)
+                            }
+                        } else {
+                            (base + 0x100, base + 0x200)
+                        }
+                    })
+                    .collect();
+
+                for &reads_per_write in &[1usize, 10, 50, 200, 1000, 10_000] {
+                    let ops = if n >= 4096 && reads_per_write <= 10 {
+                        8_000
+                    } else if reads_per_write <= 50 {
+                        20_000
+                    } else {
+                        100_000
+                    };
+                    let mut map_old = build_map();
+                    let mut map_full = build_map();
+                    let mut bufs = super::Buffers::new();
+                    bufs.map = build_map();
+                    let _ = bufs.index();
+
+                    let churn_base = 0x1000_1000 + (n as u64 + 8) * 0x1000;
+                    let churn_key = (churn_base, n + 10_000);
+                    let churn_entry = || entry(churn_base + 0x400);
+
+                    // 1) Old .take(64) reverse scan + register/remove churn
+                    let t0 = Instant::now();
+                    let mut acc = 0u64;
+                    let mut inserted = false;
+                    for op in 0..ops {
+                        if op % (reads_per_write + 1) == 0 {
+                            if inserted {
+                                map_old.remove(&churn_key);
+                            } else {
+                                map_old.insert(churn_key, churn_entry());
+                            }
+                            inserted = !inserted;
+                        } else {
+                            let (a, e) = queries[op & 4095];
+                            if let Some((k, f, u)) = old_take64_find_span(&map_old, black_box(a), black_box(e)) {
+                                acc ^= k.0 ^ f ^ u;
+                            }
+                        }
+                    }
+                    black_box(acc);
+                    let old_ns = t0.elapsed().as_nanos() as f64 / ops as f64;
+
+                    // 2) Full unbounded reverse scan + register/remove churn
+                    let t1 = Instant::now();
+                    let mut acc = 0u64;
+                    let mut inserted = false;
+                    for op in 0..ops {
+                        if op % (reads_per_write + 1) == 0 {
+                            if inserted {
+                                map_full.remove(&churn_key);
+                            } else {
+                                map_full.insert(churn_key, churn_entry());
+                            }
+                            inserted = !inserted;
+                        } else {
+                            let (a, e) = queries[op & 4095];
+                            if let Some((k, f, u)) = oracle_find_span(&map_full, black_box(a), black_box(e)) {
+                                acc ^= k.0 ^ f ^ u;
+                            }
+                        }
+                    }
+                    black_box(acc);
+                    let full_ns = t1.elapsed().as_nanos() as f64 / ops as f64;
+
+                    // 3) Buffers + OnceLock<BufferIndex> (full invalidation + rebuild on every write)
+                    let t2 = Instant::now();
+                    let mut acc = 0u64;
+                    let mut inserted = false;
+                    for op in 0..ops {
+                        if op % (reads_per_write + 1) == 0 {
+                            bufs.invalidate_index();
+                            if inserted {
+                                bufs.remove(&churn_key);
+                            } else {
+                                bufs.insert(churn_key, churn_entry());
+                            }
+                            inserted = !inserted;
+                        } else {
+                            let (a, e) = queries[op & 4095];
+                            if let Some((k, f, u)) = bufs.index().find_span(black_box(a), black_box(e)) {
+                                acc ^= k.0 ^ f ^ u;
+                            }
+                        }
+                    }
+                    black_box(acc);
+                    let idx_ns = t2.elapsed().as_nanos() as f64 / ops as f64;
+
+                    eprintln!(
+                        "{n:5} {reads_per_write:12} {old_ns:12.1} {full_ns:12.1} {idx_ns:12.1} {:9.2}x",
+                        old_ns / idx_ns
+                    );
+                }
             }
         }
     }
