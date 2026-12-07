@@ -209,7 +209,9 @@ thread_local! {
 /// `exchange_halves_two` batching, and uniform `v_readfirstlane_b32` elision).
 /// Gated on [`host_uses_wave32`]: always returns `false` on Wave64 / non-Wave32
 /// hosts even when `LARP_W32_BARRIER_OPT=1` is set.
-/// Keyed in the shader cache (`crate::SWITCHES` and `shader_cache::build`).
+/// Keyed in the shader cache via the effective activation bit in
+/// `shader_cache::build` (not via raw `crate::SWITCHES`, so Wave64 hosts with
+/// `LARP_W32_BARRIER_OPT=1` keep the same cache key as unset).
 pub fn w32_barrier_opt() -> bool {
     if !host_uses_wave32() {
         return false;
@@ -1313,5 +1315,9 @@ mod w32_switch_tests {
         assert!(!w32_barrier_opt());
         TEST_W32_BARRIER_OPT.set(Some(false));
         assert!(!w32_barrier_opt());
+
+        // Raw env var must not be hashed unconditionally via crate::SWITCHES;
+        // shader_cache::build hashes the effective w32_barrier_opt() bit instead.
+        assert!(!crate::SWITCHES.contains(&"LARP_W32_BARRIER_OPT"));
     }
 }
