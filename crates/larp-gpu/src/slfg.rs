@@ -999,6 +999,31 @@ impl State {
         }
         None
     }
+
+    /// Before `ResizeBuffers`: DLSS-G off through `try_off`. If Streamline
+    /// refuses, keep FG marked on with a rearm pending so the next eligible
+    /// frame cycles off/on cleanly.
+    fn on_resize(&mut self, try_off: impl FnOnce() -> i32) {
+        self.last_tagged = None;
+        self.stuck = 0;
+        self.previous_sizes = None;
+        self.rearm_pending = false;
+        if !self.on {
+            return;
+        }
+        let code = try_off();
+        if dlssg_options_ok(code) {
+            self.on = false;
+            self.generated = 0;
+        } else {
+            tracing::warn!(
+                code,
+                result = abi::result_name(code),
+                "Streamline: DLSS Frame Generation not switched off before a resize"
+            );
+            self.rearm_pending = true;
+        }
+    }
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -1206,17 +1231,13 @@ pub(crate) fn resizing() {
     let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(s) = state.as_mut() {
-        s.last_tagged = None;
-        s.stuck = 0;
-        s.rearm_pending = false;
-        s.previous_sizes = None;
-        if s.on {
+        s.on_resize(|| {
             let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
             let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
             // SAFETY: filled options.
-            unsafe { set_options(&viewport, &options) };
-            s.on = false;
-            s.generated = 0;
+            unsafe { set_options(&viewport, &options) }
+        });
+        if !s.on {
             FG_PER.store(1, Relaxed);
         }
     }
@@ -1528,5 +1549,63 @@ mod tests {
         assert!(state.on);
         assert_eq!(state.generated, 1);
         assert!(!state.rearm_pending);
+    }
+
+    #[test]
+    fn resize_off_failure_keeps_fg_on_and_cycles_at_next_eligible_frame() {
+        let t0 = std::time::Instant::now();
+        let mut state = State {
+            on: true,
+            generated: 1,
+            native_most: 1,
+            most: 1,
+            stuck: 5,
+            rearm_tries: 2,
+            last_tagged: Some(t0),
+            previous_sizes: Some([[1, 1]; 3]),
+            ..Default::default()
+        };
+        state.on_resize(|| -1);
+        assert!(state.on);
+        assert_eq!(state.generated, 1);
+        assert!(state.rearm_pending);
+        assert_eq!((state.stuck, state.rearm_tries), (0, 2));
+        assert!(state.last_tagged.is_none() && state.previous_sizes.is_none());
+
+        // Next eligible frame: reset is forced; if OFF fails again, rearm stays pending.
+        assert!(state.prepare_tagged(t0));
+        let mut calls = Vec::new();
+        let res = state.transition(true, 1, |enable, gen_count| {
+            calls.push((enable, gen_count));
+            -1
+        });
+        assert_eq!(res, None);
+        assert_eq!(calls, vec![(false, 0)]);
+        assert!(state.on && state.rearm_pending);
+
+        // Once Streamline accepts, the next eligible frame still forces reset and cycles off/on.
+        calls.clear();
+        assert!(state.prepare_tagged(t0 + std::time::Duration::from_millis(16)));
+        let res = state.transition(true, 1, |enable, gen_count| {
+            calls.push((enable, gen_count));
+            abi::RESULT_OK
+        });
+        assert_eq!(res, Some(true));
+        assert_eq!(calls, vec![(false, 0), (true, 1)]);
+        assert!(state.on && !state.rearm_pending);
+        assert_eq!(state.generated, 1);
+    }
+
+    #[test]
+    fn resize_off_success_clears_state_and_skips_call_when_off() {
+        let mut state = State {
+            on: true,
+            generated: 1,
+            ..Default::default()
+        };
+        state.on_resize(|| abi::RESULT_OK);
+        assert!(!state.on && !state.rearm_pending);
+        assert_eq!(state.generated, 0);
+        state.on_resize(|| panic!("no OFF call when already off"));
     }
 }
