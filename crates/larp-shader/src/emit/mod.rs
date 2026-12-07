@@ -207,8 +207,13 @@ thread_local! {
 /// `bitcode::opt::BARRIERS`, same-constant full-word `ds_write` and identical
 /// returnless commutative atomic run coalescing in `lds_left_out`, two-value
 /// `exchange_halves_two` batching, and uniform `v_readfirstlane_b32` elision).
+/// Gated on [`host_uses_wave32`]: always returns `false` on Wave64 / non-Wave32
+/// hosts even when `LARP_W32_BARRIER_OPT=1` is set.
 /// Keyed in the shader cache (`crate::SWITCHES` and `shader_cache::build`).
 pub fn w32_barrier_opt() -> bool {
+    if !host_uses_wave32() {
+        return false;
+    }
     #[cfg(test)]
     if let Some(on) = TEST_W32_BARRIER_OPT.get() {
         return on;
@@ -1286,16 +1291,27 @@ mod w32_switch_tests {
         assert!(parse_bool_switch(Some("TRUE"), false));
         assert!(parse_bool_switch(Some(" yes "), false));
 
-        struct Reset(Option<bool>);
+        struct Reset(Option<bool>, Option<bool>);
         impl Drop for Reset {
             fn drop(&mut self) {
                 TEST_W32_BARRIER_OPT.set(self.0);
+                lower::TEST_HOST_WAVE32.set(self.1);
             }
         }
-        let _guard = Reset(TEST_W32_BARRIER_OPT.get());
+        let _guard = Reset(TEST_W32_BARRIER_OPT.get(), lower::TEST_HOST_WAVE32.get());
+
+        // On Wave32 hosts, the switch honors false/true.
+        lower::TEST_HOST_WAVE32.set(Some(true));
         TEST_W32_BARRIER_OPT.set(Some(false));
         assert!(!w32_barrier_opt());
         TEST_W32_BARRIER_OPT.set(Some(true));
         assert!(w32_barrier_opt());
+
+        // On Wave64 hosts, the pass stays disabled even when opted in.
+        lower::TEST_HOST_WAVE32.set(Some(false));
+        TEST_W32_BARRIER_OPT.set(Some(true));
+        assert!(!w32_barrier_opt());
+        TEST_W32_BARRIER_OPT.set(Some(false));
+        assert!(!w32_barrier_opt());
     }
 }
