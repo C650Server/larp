@@ -1586,11 +1586,48 @@ struct Stored {
     hashes: Option<Arc<Hashes>>,
 }
 
+/// `first` mip levels present in [`Store`] indexed by `(path, index)` for
+/// `O(1)` lookup of finer or coarser variants of the same texture.
+#[derive(Default)]
+struct ContentIndex(HashMap<(u32, u32), Vec<u32>>);
+
+impl ContentIndex {
+    fn insert(&mut self, name: Name) {
+        let levels = self.0.entry((name.path, name.index)).or_default();
+        if !levels.contains(&name.first) {
+            levels.push(name.first);
+        }
+    }
+
+    fn remove(&mut self, name: Name) {
+        if let Some(levels) = self.0.get_mut(&(name.path, name.index)) {
+            levels.retain(|&f| f != name.first);
+            if levels.is_empty() {
+                self.0.remove(&(name.path, name.index));
+            }
+        }
+    }
+
+    fn has_finer(&self, name: Name) -> bool {
+        self.0
+            .get(&(name.path, name.index))
+            .is_some_and(|levels| levels.iter().any(|&f| f < name.first))
+    }
+
+    fn coarser_first_levels(&self, name: Name) -> Vec<u32> {
+        let Some(levels) = self.0.get(&(name.path, name.index)) else {
+            return Vec::new();
+        };
+        levels.iter().copied().filter(|&f| f > name.first).collect()
+    }
+}
+
 /// Every complete mip texture on the card by its name (module comment,
 /// "Kept textures"). Under the handles' lock.
 #[derive(Default)]
 struct Store {
     by_name: HashMap<Name, Stored>,
+    by_content: ContentIndex,
     /// The kept side, least recently kept first: by when, the name.
     kept: BTreeMap<u64, Name>,
     tick: u64,
@@ -1605,6 +1642,42 @@ struct Store {
 }
 
 impl Store {
+    fn insert_entry(&mut self, name: Name, stored: Stored) {
+        self.by_name.insert(name, stored);
+        self.by_content.insert(name);
+    }
+
+    fn remove_entry(&mut self, name: Name) -> Option<Stored> {
+        let removed = self.by_name.remove(&name)?;
+        self.by_content.remove(name);
+        Some(removed)
+    }
+
+    fn has_finer(&self, name: Name) -> bool {
+        self.by_content.has_finer(name)
+    }
+
+    /// Drops older coarser kept entries (`entry.first > name.first`) for the
+    /// same `(path, index)` when a finer level set is inserted or kept.
+    fn drop_coarser_kept(&mut self, name: Name, frame: u64) {
+        let coarser: Vec<Name> = self
+            .by_content
+            .coarser_first_levels(name)
+            .into_iter()
+            .filter_map(|first| {
+                let candidate = Name { path: name.path, index: name.index, first };
+                self.by_name.get(&candidate).is_some_and(|s| s.users == 0).then_some(candidate)
+            })
+            .collect();
+        for candidate in coarser {
+            if let Some(s) = self.remove_entry(candidate) {
+                self.kept.remove(&s.since);
+                self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+                self.going.push_back((crate::host::started(), frame, s.bytes));
+                add(SUPERSEDED, 1);
+            }
+        }
+    }
     /// The texture of `name` for a change of a handle of description `key`
     /// (texinfo `texinfo`, for the premise), now one of its users, with its
     /// hashes; none: not on the card (counted).
@@ -1651,28 +1724,43 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        self.insert_entry(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        self.drop_coarser_kept(name, crate::frame::current());
         true
     }
 
     /// One user of `name`'s texture `hosted` lets it go (a handle released,
     /// another texture shown in its place, a found change discarded). With
-    /// none left it is kept, if the host made it; else it leaves the store.
+    /// none left it is kept, if the host made it (and no finer mip set of
+    /// the same texture is already in the store); else it leaves the store.
     fn release(&mut self, name: Name, hosted: &Arc<Hosted>) {
-        let Some(s) = self.by_name.get_mut(&name).filter(|s| Arc::ptr_eq(&s.hosted, hosted)) else { return };
-        s.users = s.users.saturating_sub(1);
-        if s.users > 0 {
-            return;
-        }
-        let Some(bytes) = s.hosted.bytes() else {
-            self.by_name.remove(&name);
+        let bytes = {
+            let Some(s) = self.by_name.get_mut(&name).filter(|s| Arc::ptr_eq(&s.hosted, hosted)) else { return };
+            s.users = s.users.saturating_sub(1);
+            if s.users > 0 {
+                return;
+            }
+            s.hosted.bytes()
+        };
+        let Some(bytes) = bytes else {
+            self.remove_entry(name);
             return;
         };
+        let frame = crate::frame::current();
+        if self.has_finer(name) {
+            self.remove_entry(name);
+            self.going.push_back((crate::host::started(), frame, bytes));
+            add(SUPERSEDED, 1);
+            return;
+        }
         self.tick += 1;
-        (s.since, s.bytes) = (self.tick, bytes);
+        if let Some(s) = self.by_name.get_mut(&name) {
+            (s.since, s.bytes) = (self.tick, bytes);
+        }
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
+        self.drop_coarser_kept(name, frame);
         self.trim();
     }
 
@@ -1730,7 +1818,7 @@ impl Store {
     /// bytes, none with nothing kept.
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
-        let s = self.by_name.remove(&name)?;
+        let s = self.remove_entry(name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
         add(DROPPED, 1);
@@ -1800,6 +1888,38 @@ mod kept_cap_tests {
         assert_eq!(parse_kept_cap(Some("0")), Some(0));
         // Never overflows.
         assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
+    }
+
+    #[test]
+    fn content_index_tracks_finer_and_coarser_levels_and_cleans_up() {
+        let mut idx = super::ContentIndex::default();
+        let mip0 = super::Name { path: 10, index: 20, first: 0 };
+        let mip2 = super::Name { path: 10, index: 20, first: 2 };
+        let mip4 = super::Name { path: 10, index: 20, first: 4 };
+        let other = super::Name { path: 10, index: 21, first: 0 };
+
+        idx.insert(mip2);
+        idx.insert(mip2); // idempotent
+        idx.insert(mip4);
+        idx.insert(other);
+
+        assert!(!idx.has_finer(mip2));
+        assert!(idx.has_finer(mip4));
+        assert!(!idx.has_finer(other));
+
+        idx.insert(mip0);
+        assert!(idx.has_finer(mip2));
+        assert!(idx.has_finer(mip4));
+        let mut coarser = idx.coarser_first_levels(mip0);
+        coarser.sort_unstable();
+        assert_eq!(coarser, vec![2, 4]);
+
+        idx.remove(mip0);
+        assert!(!idx.has_finer(mip2));
+        idx.remove(mip2);
+        idx.remove(mip4);
+        assert!(!idx.0.contains_key(&(10, 20)));
+        assert!(idx.0.contains_key(&(10, 21)));
     }
 }
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the
