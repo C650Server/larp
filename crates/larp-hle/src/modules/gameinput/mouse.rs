@@ -7,10 +7,14 @@
 //! - Natural PC action-game keybinds + customizable `controls.ini` beside `larp`
 //! - Auto cursor capture on window click (when in `mnk` mode or no controller used),
 //!   auto release on focus loss, `F10` menu open, or `Alt+Tab`
+//! - In gamepad-only mode, hide the OS cursor only over the client area while
+//!   the game window is foreground; keep title-bar and resize cursors visible
 //! - While captured, the OS cursor is centre-locked (`ClipCursor` 1×1) so relative
 //!   Raw Input look does not stall at the window edges (#1063)
 //! - On the world map the mouse is let go and drives the map (`crate::mapmouse`:
-//!   click = waypoint, drag = pan, wheel = zoom); it is taken back when the map closes
+//!   click = waypoint, drag = pan, wheel = zoom); it is taken back when the map closes.
+//!   With `LARP_MAP_MOUSE=wheel` it stays captured there (no cursor): the wheel
+//!   zooms and the buttons press what they press in play
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -149,8 +153,8 @@ pub fn right_stick_mouse_active() -> bool {
     RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed)
 }
 
-const MIN_SENS: f32 = 0.05;
-const MAX_SENS: f32 = 10.0;
+pub(crate) const MIN_SENS: f32 = 0.05;
+pub(crate) const MAX_SENS: f32 = 10.0;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ControlMeta {
@@ -391,14 +395,14 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "flight_yaw_left",
         aliases: &[],
         label: "Aircraft: yaw left (X)",
-        about: "Pilot seat only: yaw / rudder left (sends X, GTA VI's aircraft scheme). Unbound by default (Classic PC profile: Q, Num7).",
+        about: "Pilot seat only: yaw / rudder left (sends X, the game's aircraft scheme). Unbound by default (Classic PC profile: Q, Num7).",
         default_text: "none",
     },
     ControlMeta {
         key: "flight_yaw_right",
         aliases: &[],
         label: "Aircraft: yaw right (B)",
-        about: "Pilot seat only: yaw / rudder right (sends B, GTA VI's aircraft scheme). Unbound by default (Classic PC profile: E, Num9).",
+        about: "Pilot seat only: yaw / rudder right (sends B, the game's aircraft scheme). Unbound by default (Classic PC profile: E, Num9).",
         default_text: "none",
     },
     ControlMeta {
@@ -433,7 +437,7 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "flight_fire",
         aliases: &[],
         label: "Aircraft: fire (RB)",
-        about: "Pilot seat only: fire the aircraft's weapons (sends RB, GTA VI's aircraft scheme). Unbound by default (Classic PC profile: Space, Num0).",
+        about: "Pilot seat only: fire the aircraft's weapons (sends RB, the game's aircraft scheme). Unbound by default (Classic PC profile: Space, Num0).",
         default_text: "none",
     },
     ControlMeta {
@@ -835,7 +839,7 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
     push_bind(&["map"], b'M', MENU);
     push_bind(&["a", "sprint"], 0x10, A);
     push_bind(&["confirm"], 0x0D, A);
-    push_bind(&["x", "jump", "melee"], 0x20, X);
+    push_bind(&["x", "jump"], 0x20, X);
     push_bind(&["b", "reload"], b'R', B);
     push_bind(&["cancel"], 0x08, B);
     push_bind(&["y", "enter_vehicle"], b'F', Y);
@@ -848,6 +852,12 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
     push_bind(&["dpaddown", "dpad_down"], 0x28, DOWN);
     push_bind(&["dpadleft", "dpad_left"], 0x25, LEFT);
     push_bind(&["dpadright", "dpad_right"], 0x27, RIGHT);
+    // `melee`: more keys for X beside jump's, none by default.
+    for vk in key_for(&["melee"], 0) {
+        if vk != 0 {
+            buttons.push((vk, X));
+        }
+    }
     buttons.push((b'1', UP));
     buttons.push((b'2', DOWN));
     buttons.push((b'3', LEFT));
@@ -1373,6 +1383,125 @@ pub(crate) fn clear_control(control_key: &str) -> Result<PathBuf, String> {
     })
 }
 
+/// The key text of a control as the F10 Controls tab has it now, for the
+/// settings export: key names joined by `, `, or `none` when unbound.
+pub(crate) fn binding_text(control_key: &str) -> Option<String> {
+    let shown = format_binding(control_key);
+    match shown.as_str() {
+        "(unknown)" => None,
+        "(unbound)" => Some("none".to_owned()),
+        _ => Some(shown),
+    }
+}
+
+/// A key text from a settings file checked and written the way the file
+/// keeps it: each key name known (`none` for unbound), none otherwise.
+pub(crate) fn clean_binding(text: &str) -> Option<String> {
+    let t = text.trim();
+    if t.eq_ignore_ascii_case("none") || t.eq_ignore_ascii_case("unbound") {
+        return Some("none".to_owned());
+    }
+    let names: Option<Vec<String>> = t.split(',').map(|p| parse_vk(p.trim()).map(vk_name)).collect();
+    names.filter(|n| !n.is_empty()).map(|n| n.join(", "))
+}
+
+/// What a settings import changes in `controls.ini` (the F10 Controls tab's
+/// own values, each checked by the caller); every part is optional.
+#[derive(Default)]
+pub(crate) struct ControlsImport {
+    pub(crate) profile: Option<Profile>,
+    pub(crate) enabled: Option<bool>,
+    pub(crate) sensitivity: Option<f32>,
+    pub(crate) invert_y: Option<bool>,
+    pub(crate) wheel_invert: Option<bool>,
+    pub(crate) vehicle_auto_center: Option<AutoCenterMode>,
+    pub(crate) keyboard_driving: Option<bool>,
+    /// Control key (`CONTROLS`) and its key text (`clean_binding`'s).
+    pub(crate) binds: Vec<(&'static str, String)>,
+}
+
+impl ControlsImport {
+    /// How many values it sets.
+    pub(crate) fn count(&self) -> usize {
+        [
+            self.profile.is_some(),
+            self.enabled.is_some(),
+            self.sensitivity.is_some(),
+            self.invert_y.is_some(),
+            self.wheel_invert.is_some(),
+            self.vehicle_auto_center.is_some(),
+            self.keyboard_driving.is_some(),
+        ]
+        .into_iter()
+        .filter(|&b| b)
+        .count()
+            + self.binds.len()
+    }
+}
+
+/// Applies the import live and saves `controls.ini` once. A profile other
+/// than Custom replaces every binding first; the listed bindings come after
+/// and make the profile Custom.
+pub(crate) fn import_controls(c: &ControlsImport) -> Result<PathBuf, String> {
+    mutate_and_save(|s| {
+        if let Some(p) = c.profile {
+            apply_profile_to(&mut s.raw_text, &mut s.entries, p);
+            s.profile = p;
+        }
+        if let Some(on) = c.enabled
+            && controls_mode() != ControlsMode::Pad
+        {
+            s.enabled = on;
+            let val = if on { "1" } else { "0" };
+            s.entries.insert("enabled".to_owned(), val.to_owned());
+            s.raw_text = upsert_ini_key(&s.raw_text, "enabled", &[], val);
+        }
+        if let Some(sens) = c.sensitivity {
+            let clamped = sens.clamp(MIN_SENS, MAX_SENS);
+            s.sens = clamped;
+            let val = format!("{clamped:.2}");
+            s.entries.insert("sensitivity".to_owned(), val.clone());
+            s.entries.remove("mouse_sensitivity");
+            s.raw_text = upsert_ini_key(&s.raw_text, "sensitivity", &["mouse_sensitivity"], &val);
+        }
+        if let Some(on) = c.invert_y {
+            s.invert_y = on;
+            let val = if on { "1" } else { "0" };
+            s.entries.insert("invert_y".to_owned(), val.to_owned());
+            s.raw_text = upsert_ini_key(&s.raw_text, "invert_y", &[], val);
+        }
+        if let Some(on) = c.wheel_invert {
+            s.wheel_invert = on;
+            let val = if on { "1" } else { "0" };
+            s.entries.insert("wheel_invert".to_owned(), val.to_owned());
+            s.raw_text = upsert_ini_key(&s.raw_text, "wheel_invert", &[], val);
+        }
+        if let Some(mode) = c.vehicle_auto_center {
+            s.vehicle_auto_center = mode;
+            let val = mode.ini_value();
+            s.entries.insert("vehicle_auto_center".to_owned(), val.to_owned());
+            s.raw_text = upsert_ini_key(&s.raw_text, "vehicle_auto_center", &[], val);
+        }
+        if let Some(on) = c.keyboard_driving {
+            s.keyboard_driving = on;
+            let val = if on { "1" } else { "0" };
+            s.entries.insert("keyboard_driving".to_owned(), val.to_owned());
+            s.raw_text = upsert_ini_key(&s.raw_text, "keyboard_driving", &[], val);
+        }
+        for (key, value) in &c.binds {
+            let Some(meta) = CONTROLS.iter().find(|m| m.key == *key) else { continue };
+            for &alias in meta.aliases {
+                s.entries.remove(alias);
+            }
+            s.entries.insert(meta.key.to_owned(), value.clone());
+            s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, value);
+        }
+        if !c.binds.is_empty() {
+            mark_custom(s);
+        }
+    })
+}
+
 /// A set of key & mouse bindings the F10 Controls tab can switch between.
 ///
 /// `Modern` is the built-in layout (a file without binding keys); `Classic` is the
@@ -1404,7 +1533,7 @@ impl Profile {
         }
     }
 
-    fn parse(text: &str) -> Option<Profile> {
+    pub(crate) fn parse(text: &str) -> Option<Profile> {
         match text.trim().to_ascii_lowercase().as_str() {
             "modern" | "default" => Some(Profile::Modern),
             "classic" => Some(Profile::Classic),
@@ -1469,12 +1598,12 @@ const CLASSIC_PRESET: &[(&str, &str)] = &[
     ("radio_wheel", "Q"),
     ("headlights", "H"),
     // Added after the profile shipped (see `PRESET_ADDITIONS`): puzzle drag
-    // on the mouse's side buttons, and GTA V PC's flight keys (pilot seat only).
+    // on the mouse's side buttons, and classic PC flight keys (pilot seat only).
     ("left_stick_drag", "MOUSE4"),
     ("right_stick_drag", "MOUSE5"),
-    // GTA VI's aircraft keys as upstream PR #482 defines them (WASD pitch / roll,
+    // The game's aircraft keys as upstream PR #482 defines them (WASD pitch / roll,
     // Q / E yaw, Space fire; LMB / RMB stay the throttle triggers), plus the
-    // numpad as GTA V PC has it (NumLock on). No key is bound twice.
+    // numpad as classic PC games have it (NumLock on). No key is bound twice.
     ("flight_throttle_up", "NUMADD"),
     ("flight_throttle_down", "NUMSUBTRACT"),
     ("flight_yaw_left", "Q, NUM7"),
@@ -1927,6 +2056,50 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) {
     }
 }
 
+/// What the open world map does with a window message: whether the mouse is
+/// let go for it (and taken back once the map closes), and whether the
+/// message goes to the map (`crate::mapmouse`) instead of the play handling.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MapRoute {
+    let_go: bool,
+    to_map: bool,
+}
+
+/// [`MapRoute`] of `message` while the map is open. With
+/// `LARP_MAP_MOUSE=wheel` (`wheel_only`) the mouse is never let go and the
+/// map gets the wheel alone: moves, raw input and the buttons stay on the
+/// captured path, as in play.
+#[cfg(windows)]
+fn map_route(wheel_only: bool, message: u32) -> MapRoute {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    if wheel_only {
+        return MapRoute {
+            let_go: false,
+            to_map: message == wm::WM_MOUSEWHEEL,
+        };
+    }
+    let to_map = matches!(
+        message,
+        wm::WM_MOUSEMOVE
+            | wm::WM_LBUTTONDOWN
+            | wm::WM_LBUTTONUP
+            | wm::WM_RBUTTONDOWN
+            | wm::WM_RBUTTONUP
+            | wm::WM_MBUTTONDOWN
+            | wm::WM_MBUTTONUP
+            | wm::WM_XBUTTONDOWN
+            | wm::WM_MOUSEWHEEL
+    );
+    MapRoute { let_go: true, to_map }
+}
+
+#[cfg(windows)]
+fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    message == wm::WM_SETCURSOR && foreground && (lparam as u16) == wm::HTCLIENT as u16
+}
+
 #[cfg(windows)]
 pub fn handle_window_message(
     hwnd: windows_sys::Win32::Foundation::HWND,
@@ -1942,6 +2115,11 @@ pub fn handle_window_message(
     if !mnk_enabled() {
         if CAPTURED.load(Ordering::Relaxed) {
             set_capture(hwnd, false);
+        }
+        let foreground = unsafe { wm::GetForegroundWindow() == hwnd };
+        if should_hide_pad_cursor(message, lparam, foreground) {
+            unsafe { wm::SetCursor(std::ptr::null_mut()) };
+            return true;
         }
         return false;
     }
@@ -1966,22 +2144,12 @@ pub fn handle_window_message(
         crate::mapmouse::is_map_active()
     };
     if on_map {
-        if CAPTURED.load(Ordering::Relaxed) {
+        let route = map_route(crate::mapmouse::wheel_only(), message);
+        if route.let_go && CAPTURED.load(Ordering::Relaxed) {
             set_capture(hwnd, false);
             MAP_RELEASED.store(true, Ordering::Relaxed);
         }
-        if matches!(
-            message,
-            wm::WM_MOUSEMOVE
-                | wm::WM_LBUTTONDOWN
-                | wm::WM_LBUTTONUP
-                | wm::WM_RBUTTONDOWN
-                | wm::WM_RBUTTONUP
-                | wm::WM_MBUTTONDOWN
-                | wm::WM_MBUTTONUP
-                | wm::WM_XBUTTONDOWN
-                | wm::WM_MOUSEWHEEL
-        ) {
+        if route.to_map {
             crate::mapmouse::on_message(hwnd, message, wparam, lparam);
             return false;
         }
@@ -2381,7 +2549,7 @@ const DEFAULT_DRAG_RANGE: f32 = 400.0;
 static DRAG_RANGE_BITS: AtomicU32 = AtomicU32::new(0);
 /// `flight_mouse` / `LARP_FLIGHT_MOUSE` (off by default): in the pilot's seat
 /// (with flight keys bound) the mouse flies (pitch / roll on the left stick)
-/// instead of turning the camera, as GTA V's "mouse control for flying".
+/// instead of turning the camera, like the classic PC "mouse control for flying".
 static FLIGHT_MOUSE: AtomicBool = AtomicBool::new(false);
 
 /// Where the puzzle drag has put each stick (raw, before the dead-zone clear).
@@ -2449,7 +2617,7 @@ fn eval_flight_buttons(cfg: &Bindings, keys: &[KeyState], mb: u32, direct_active
     eval_buttons(&free, keys, mb_free, false, false, direct_active)
 }
 
-/// The pilot's-seat keys on the pad GTA VI's aircraft read (RT / LT throttle
+/// The pilot's-seat keys on the pad the game's aircraft read (RT / LT throttle
 /// or climb / descend, X / B yaw, the left stick pitch and roll, RB fire, L3
 /// the landing gear). Move keys that are not flight
 /// keys still move the left stick; LMB / RMB stay RT / LT.
@@ -2473,7 +2641,7 @@ fn apply_flight_overrides(
     *left_y = (held(&f.pitch_down) - held(&f.pitch_up) + free(&[cfg.move_up]) - free(&[cfg.move_down])).clamp(-1.0, 1.0);
     *right_trigger = right_trigger.max(held(&f.throttle_up));
     *left_trigger = left_trigger.max(held(&f.throttle_down));
-    // GTA VI's aircraft scheme (as documented in upstream PRs #482 and #794):
+    // the game's aircraft scheme (as documented in upstream PRs #482 and #794):
     // yaw left / right are X / B, fire is RB, the landing gear is L3.
     if held(&f.yaw_left) > 0.0 {
         *buttons |= X;
@@ -2664,6 +2832,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         (0.0, 0.0)
     } else if !rs_mouse_held && crate::mousehook::camera_live() {
         (0.0, 0.0)
+    } else if crate::mapmouse::wheel_only() && MAP_OPEN_HINT.load(Ordering::Relaxed) {
+        // On the map with `LARP_MAP_MOUSE=wheel` the mouse moves nothing.
+        (0.0, 0.0)
     } else {
         smooth_mouse_stick(dx, dy, sens, invert_y)
     };
@@ -2699,6 +2870,17 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn gamepad_cursor_hides_only_over_foreground_client_area() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        assert!(should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTCLIENT as isize, true));
+        assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTCAPTION as isize, true));
+        assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTLEFT as isize, true));
+        assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTCLIENT as isize, false));
+        assert!(!should_hide_pad_cursor(wm::WM_MOUSEMOVE, wm::HTCLIENT as isize, true));
+    }
 
     fn ks(vk: u8) -> KeyState {
         KeyState {
@@ -2908,6 +3090,41 @@ mod tests {
         assert!((effective_look_sensitivity(0.8, 0.5, true) - 0.4).abs() < 1e-6);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn on_the_map_the_wheel_mode_keeps_the_mouse_and_gives_the_map_the_wheel_alone() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        let buttons = [
+            wm::WM_LBUTTONDOWN,
+            wm::WM_LBUTTONUP,
+            wm::WM_RBUTTONDOWN,
+            wm::WM_RBUTTONUP,
+            wm::WM_MBUTTONDOWN,
+            wm::WM_MBUTTONUP,
+            wm::WM_XBUTTONDOWN,
+            wm::WM_XBUTTONUP,
+        ];
+        // `LARP_MAP_MOUSE=wheel`: the wheel goes to the map and only there
+        // (the play handling, which makes D-pad presses of it, never sees it).
+        assert_eq!(map_route(true, wm::WM_MOUSEWHEEL), MapRoute { let_go: false, to_map: true });
+        // Moves, raw input, the buttons and the focus stay on the captured
+        // path, as in play. The mouse is never let go, so nothing is taken
+        // back when the map closes.
+        for m in [wm::WM_MOUSEMOVE, wm::WM_INPUT, wm::WM_KILLFOCUS, wm::WM_SETFOCUS, wm::WM_ACTIVATE]
+            .into_iter()
+            .chain(buttons)
+        {
+            assert_eq!(map_route(true, m), MapRoute { let_go: false, to_map: false }, "message {m:#x}");
+        }
+        // The full map mouse, as before: let go, and the map takes the moves,
+        // the buttons (not an X button's up) and the wheel.
+        for m in [wm::WM_MOUSEMOVE, wm::WM_MOUSEWHEEL].into_iter().chain(buttons) {
+            let to_map = m != wm::WM_XBUTTONUP;
+            assert_eq!(map_route(false, m), MapRoute { let_go: true, to_map }, "message {m:#x}");
+        }
+        assert_eq!(map_route(false, wm::WM_INPUT), MapRoute { let_go: true, to_map: false });
+    }
+
     #[test]
     fn discard_motion_clears_armed_aiming_so_look_sensitivity_stays_at_the_base() {
         ARMED_AIMING.store(true, Ordering::Relaxed);
@@ -3106,6 +3323,25 @@ mod tests {
         let b = build_bindings(&map);
         assert_eq!(b.right_trigger_vk, 0x05);
         assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), 0);
+    }
+
+    #[test]
+    fn melee_adds_a_key_for_x_beside_jump() {
+        let mouse4 = |b: &Bindings| eval_buttons(b, &[], MB_X1, false, false, false);
+        let space = |b: &Bindings| eval_buttons(b, &[ks(0x20)], 0, false, false, false);
+        // controls.example.ini has `jump = SPACE` and suggests `melee = Mouse4`.
+        let b = build_bindings(&parse_ini_text("jump = SPACE\nmelee = Mouse4\n"));
+        assert_eq!(mouse4(&b), X, "Mouse4 presses X, not LB");
+        assert_eq!(space(&b), X, "Space still jumps");
+        // Melee alone keeps jump's default key.
+        let b = build_bindings(&parse_ini_text("melee = Mouse4\n"));
+        assert_eq!(space(&b), X, "Space still jumps");
+        // Each is cleared on its own.
+        let b = build_bindings(&parse_ini_text("jump = none\nmelee = Mouse4\n"));
+        assert_eq!(mouse4(&b), X);
+        assert_eq!(space(&b), 0);
+        let b = build_bindings(&parse_ini_text("jump = SPACE\nmelee = none\n"));
+        assert_eq!(space(&b), X);
     }
 
     #[test]
