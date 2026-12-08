@@ -2982,16 +2982,18 @@ mod tests {
     fn zero_wait_budget_returns_immediately_without_blocking() {
         let p = pending("vertex", "zero_budget");
         wait_budgeted(&p, 0, Duration::ZERO);
+        // 0 ms is a real zero budget: the draw never waits at the first miss.
         assert_eq!(
             budgeted_wait(false, false, false, Some(Duration::ZERO), false),
             BudgetedWait::Wait(Duration::ZERO)
         );
+        // The budget is per frame, not per pipeline: a prior dropped
+        // draw must not make later frames take the default path.
         assert_eq!(
             budgeted_wait(false, false, true, Some(Duration::ZERO), false),
-            BudgetedWait::DefaultPath
+            BudgetedWait::Wait(Duration::ZERO)
         );
     }
-
     #[test]
     fn parse_quad_prewarm_is_on_only_for_one() {
         assert!(!parse_quad_prewarm(None));
