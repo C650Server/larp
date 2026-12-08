@@ -2033,7 +2033,7 @@ impl Shadow {
         // committed buffer is.
         let mut slab = None;
         let pooled = pooled.or_else(|| {
-            let (heap, offset, placed) = crate::ownedslab::place(size)?;
+            let (heap, offset, placed) = crate::ownedslab::place(size, crate::ownedslab::CopyKind::Owned)?;
             let buffer = host()?
                 .owned_title_buffer(size, Some((&heap, offset)))
                 .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
@@ -2212,14 +2212,42 @@ impl Shadow {
     /// [`Shadow::owned_copy`]'s, a buffer in the card's memory of the
     /// object's size on 64 KiB, made zeroed, that no CPU maps; counted
     /// apart from the copies of memory the GPU owns.
+    ///
+    /// With `LARP_COPIES_PLACED` (and the thread that makes their heaps
+    /// ahead) it is placed with other copies (`crate::ownedslab`), in a range
+    /// never placed before, so zeroed as a committed buffer is, and with the
+    /// same description and state (`Host::uav_buffer_from`); else, or where
+    /// there is no room, it is committed, as before.
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
+        use crate::ahead::counter::{BO_COMMITTED, BO_LARGE, BO_NO_HEAP, BO_PLACED};
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        crate::ahead::count(crate::ahead::counter::BO_COMMITTED);
-        if size > 1 << 20 {
-            crate::ahead::count(crate::ahead::counter::BO_LARGE);
-        }
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        let host = host()?;
+        let mut slab = None;
+        let placed = if crate::perf_flags::copies_placed() && crate::ahead::running() {
+            crate::ownedslab::place(size, crate::ownedslab::CopyKind::Uploaded).and_then(|(heap, offset, place)| {
+                let buffer = host.uav_buffer_from(&heap, offset, size).filter(|b| crate::poolheap::hold(b, &heap))?;
+                slab = Some(place);
+                Some(buffer)
+            })
+        } else {
+            None
+        };
+        let buffer = match placed {
+            Some(buffer) => {
+                crate::ahead::count(BO_PLACED);
+                buffer
+            }
+            None => {
+                crate::ahead::count(BO_COMMITTED);
+                if size > 1 << 20 {
+                    crate::ahead::count(BO_LARGE);
+                } else if crate::perf_flags::copies_placed() {
+                    crate::ahead::count(BO_NO_HEAP);
+                }
+                host.uav_buffer(crate::hostmem::Pool::Copies, size)?
+            }
+        };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2227,6 +2255,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
+        shadow.slab = slab;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         Some(shadow)

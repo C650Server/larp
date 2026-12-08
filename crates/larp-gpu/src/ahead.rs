@@ -27,15 +27,17 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(usize)]
 pub(crate) enum Job {
+    /// The next heap for copies of title memory (`crate::ownedslab`): title threads wait for it.
+    CopiesHeap = 0,
     /// The next upload arena of `crate::texevents`, placed in an upload heap there is.
-    Arena = 0,
+    Arena = 1,
     /// A heap of upload memory of `crate::heaps`, made ahead.
-    UploadHeap = 1,
+    UploadHeap = 2,
     /// An emptied upload heap released (`crate::heaps`), one a pass.
-    Release = 2,
+    Release = 3,
     /// Sample the figures the line says, and the host's RAM state (and trim kept upload heaps
     /// below its floor).
-    Stats = 3,
+    Stats = 4,
 }
 
 /// What a job did.
@@ -46,7 +48,6 @@ pub(crate) enum Step {
     /// More to do: asked again.
     More,
     /// Not allowed now (a budget refusal): run again after [`LATER`].
-    #[allow(dead_code)]
     Later,
     /// A driver call failed (or the job panicked): run again after
     /// [`BACK_OFF`].
@@ -64,7 +65,8 @@ const OVERDUE_MS: u64 = 250;
 /// The jobs and what runs them, in priority order: copies first (title
 /// threads wait for them), then the storage workers' upload memory, then
 /// releases and figures.
-const JOBS: [(Job, fn() -> Step); 4] = [
+const JOBS: [(Job, fn() -> Step); 5] = [
+    (Job::CopiesHeap, crate::ownedslab::make_ahead),
     (Job::Arena, crate::texevents::make_ahead),
     (Job::UploadHeap, crate::heaps::make_upload_ahead),
     (Job::Release, crate::heaps::release_one),
@@ -103,7 +105,6 @@ pub(crate) fn want(job: Job) -> bool {
 
 /// [`want`], for an ask that may skip a `Later` back-off of the job (it
 /// always unparks: the job may be asked already).
-#[allow(dead_code)]
 pub(crate) fn want_now(job: Job) -> bool {
     let Some(Some(t)) = WORKER.get() else { return false };
     URGENT.fetch_or(1 << job as usize, AcqRel);
@@ -130,6 +131,10 @@ pub(crate) fn start() {
         }
     });
     want(Job::Stats);
+    // The first heap for copies, before the first burst of them.
+    if crate::perf_flags::copies_placed() {
+        want(Job::CopiesHeap);
+    }
 }
 
 /// What runs next.
