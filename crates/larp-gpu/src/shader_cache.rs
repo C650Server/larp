@@ -53,6 +53,7 @@ fn build_hash_with(
     view_title_limit: u32,
     wave32: bool,
     native_f16: bool,
+    nvidia: bool,
     w32_opt: bool,
     shader_opt: u32,
     mut env_var: impl FnMut(&str) -> Option<std::ffi::OsString>,
@@ -71,8 +72,8 @@ fn build_hash_with(
     hash.update(&view_heap_limit.to_le_bytes());
     hash.update(&view_title_limit.to_le_bytes());
     // And whether the host runs waves of 32 (wave64 programs are made
-    // for them then), native SM 6.2 16-bit floats, and whether Wave32 barrier optimization is active.
-    hash.update(&[u8::from(wave32), u8::from(native_f16), u8::from(w32_opt)]);
+    // for them then), native SM 6.2 16-bit floats, NVIDIA (`USER_ZERO`), and whether Wave32 barrier optimization is active.
+    hash.update(&[u8::from(wave32), u8::from(native_f16), u8::from(nvidia), u8::from(w32_opt)]);
     // So are the switches a translation reads: without them here a
     // run with a translator switch set is served the translations an
     // earlier run of the same executable cached with the switch unset.
@@ -106,6 +107,7 @@ fn build() -> &'static [u8; 32] {
             larp_shader::emit::view_title_limit(),
             larp_shader::emit::host_uses_wave32(),
             larp_shader::emit::host_uses_native_f16(),
+            larp_shader::emit::host_nvidia(),
             larp_shader::emit::w32_barrier_opt(),
             larp_shader::emit::shader_opt(),
             |name| std::env::var_os(name),
@@ -452,16 +454,16 @@ fn w32_barrier_opt_cache_key_matches_on_wave64_and_splits_on_wave32() {
 
     // Wave64 host: w32_barrier_opt() is effectively false even when LARP_W32_BARRIER_OPT=1,
     // and raw LARP_W32_BARRIER_OPT is not in crate::SWITCHES, so the build key must stay identical.
-    let w64_unset = build_hash_with(4096, 999_999, 606_782, false, false, false, 0x7f, env_unset);
-    let w64_env1 = build_hash_with(4096, 999_999, 606_782, false, false, false, 0x7f, env_w32_on);
+    let w64_unset = build_hash_with(4096, 999_999, 606_782, false, false, false, false, 0x7f, env_unset);
+    let w64_env1 = build_hash_with(4096, 999_999, 606_782, false, false, false, false, 0x7f, env_w32_on);
     assert_eq!(
         w64_unset, w64_env1,
         "Wave64 cache key must not miss when LARP_W32_BARRIER_OPT=1 is set"
     );
 
     // Wave32 host: effective activation bit flips between 0 and 1, splitting the cache key.
-    let w32_off = build_hash_with(4096, 999_999, 606_782, true, false, false, 0x7f, env_unset);
-    let w32_on = build_hash_with(4096, 999_999, 606_782, true, false, true, 0x7f, env_w32_on);
+    let w32_off = build_hash_with(4096, 999_999, 606_782, true, false, false, false, 0x7f, env_unset);
+    let w32_on = build_hash_with(4096, 999_999, 606_782, true, false, false, true, 0x7f, env_w32_on);
     assert_ne!(
         w32_off, w32_on,
         "Wave32 cache key must differ when LARP_W32_BARRIER_OPT is active"

@@ -3308,6 +3308,11 @@ fn create() -> windows::core::Result<Host> {
             && o4.Native16BitShaderOpsSupported.as_bool();
         larp_shader::emit::set_host_uses_native_f16(native_f16);
         tracing::info!(native_f16, "host device: native 16-bit shader ops");
+        // NVIDIA's graphics stages read user data at rows the driver cannot know
+        // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen.
+        larp_shader::emit::set_host_nvidia(
+            adapter.as_ref().and_then(|a| a.GetDesc1().ok()).is_some_and(|d| d.VendorId == 0x10de),
+        );
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
