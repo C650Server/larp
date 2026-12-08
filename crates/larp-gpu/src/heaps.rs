@@ -317,8 +317,13 @@ pub(crate) fn make_upload_ahead() -> crate::ahead::Step {
     if !crate::ahead::ram_ok() {
         return Step::Done;
     }
-    let Some(host) = crate::host::host() else { return Step::Failed };
-    let Some(heap) = create(&host.device, Kind::Upload, false) else { return Step::Failed };
+    // A make that fails lets a waiting arena go (the job's retries are capped, and a waiting arena
+    // stops the three-quarters cuts from asking): the next such cut asks for it again.
+    let made = crate::host::host().and_then(|host| create(&host.device, Kind::Upload, false));
+    let Some(heap) = made else {
+        crate::texevents::upload_room_dropped();
+        return Step::Failed;
+    };
     let surplus = {
         let mut pools = pools();
         let pool = &mut pools[Kind::Upload as usize];

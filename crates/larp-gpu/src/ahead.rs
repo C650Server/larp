@@ -113,14 +113,15 @@ pub(crate) fn want_now(job: Job) -> bool {
     true
 }
 
-/// [`start`], once: called by `crate::host::host` on every call after the host is published (an
-/// atomic swap after the first). A panic in it is caught: no poisoned `Once` for every later
-/// `host()`; without the thread, `running()` is false and the callers do as before.
+/// [`start`], once: called by `crate::host::host` on every call after the host is published (one
+/// check after the first); other callers wait for the first. A panic in it is caught inside the
+/// `Once`, which so is never poisoned; without the thread, `running()` is false and the callers
+/// do as before.
 pub(crate) fn start_once() {
-    static STARTED: AtomicBool = AtomicBool::new(false);
-    if !STARTED.load(Acquire) && !STARTED.swap(true, AcqRel) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
         let _ = catch_unwind(start);
-    }
+    });
 }
 
 /// Starts the thread (once, [`start_once`]).
