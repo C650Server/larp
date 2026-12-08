@@ -358,21 +358,38 @@ fn spare_state() -> crate::draw::State {
         .unwrap_or_default()
 }
 
-/// Keeps only a state within the pool's count and estimated payload bounds.
-/// Rejected states are dropped after releasing `SPARE_STATES` so heap freeing
-/// never extends the pool mutex critical section.
-fn keep_spare_state(state: crate::draw::State) {
-    let bytes = state.estimated_payload_bytes();
-    let rejected = SPARE_STATES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .keep(state, bytes)
-        .err();
-    if rejected.is_some() {
+/// Keeps only states within the pool's count and estimated payload bounds,
+/// sizing outside `SPARE_STATES` and locking once per batch. Rejected states are
+/// dropped after releasing the mutex so heap freeing never extends the critical section.
+fn keep_spare_states(states: impl IntoIterator<Item = crate::draw::State>) {
+    let sized: Vec<_> = states
+        .into_iter()
+        .map(|state| {
+            let bytes = state.estimated_payload_bytes();
+            (state, bytes)
+        })
+        .collect();
+    if sized.is_empty() {
+        return;
+    }
+    let mut rejected = Vec::new();
+    {
+        let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+        for (state, bytes) in sized {
+            if let Err(over) = spare.keep(state, bytes) {
+                rejected.push(over);
+            }
+        }
+    }
+    if !rejected.is_empty() {
         #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::SpareStatesOver, 1);
+        crate::copystat::add(crate::copystat::C::SpareStatesOver, rejected.len() as u64);
     }
     drop(rejected);
+}
+
+fn keep_spare_state(state: crate::draw::State) {
+    keep_spare_states(std::iter::once(state));
 }
 
 /// A host list that has run and was given back ([`IDLE`]), if one is kept.
@@ -446,9 +463,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             projected += 1;
         }
         if !states.is_empty() {
-            for state in states {
-                keep_spare_state(state);
-            }
+            keep_spare_states(states);
         }
         if !to_idle.is_empty() {
             let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
@@ -3318,6 +3333,18 @@ mod spare_state_pool_tests {
         }
         assert_eq!(pool.states.len(), IDLE_MOST.0);
         assert!(pool.keep(crate::draw::State::default(), 0).is_err());
+        assert_eq!(pool.over_budget_drops, 1);
+    }
+
+    #[test]
+    fn spare_state_pool_rejects_oversized_persistent_built_state() {
+        let mut pool = SpareStates::default();
+        let mut state = crate::draw::State::default();
+        // Reserve > 16 MiB across persistent Built words (4 bytes each).
+        state.insert_persistent_words_for_test(1, (SPARE_STATE_PAYLOAD_BYTES_MOST / 4) + 1);
+        let bytes = state.estimated_payload_bytes();
+        assert!(bytes > SPARE_STATE_PAYLOAD_BYTES_MOST);
+        assert!(pool.keep(state, bytes).is_err());
         assert_eq!(pool.over_budget_drops, 1);
     }
 }
