@@ -1101,7 +1101,14 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
             return None;
         }
         match q.cut(len, None) {
-            Ok((cut, _)) => return Some(then(q, cut)),
+            // What the cut handed back (the arena `take_next` replaced) is let go after the lock: its
+            // last release may reach `crate::heaps` and the driver.
+            Ok((cut, spare)) => {
+                let r = then(q, cut);
+                drop(g);
+                drop(spare);
+                return Some(r);
+            }
             Err(want) => want,
         }
     };
@@ -1122,7 +1129,14 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
             return None;
         }
         match q.cut(len, None) {
-            Ok((cut, _)) => return Some(then(q, cut)),
+            // As above: the spare goes after both locks.
+            Ok((cut, spare)) => {
+                let r = then(q, cut);
+                drop(g);
+                drop(guard);
+                drop(spare);
+                return Some(r);
+            }
             Err(w) => want = w,
         }
         drop(g);
@@ -1145,6 +1159,8 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
         drop(spare);
         return None;
     }
+    // (`cut` refuses only a `Made` of the other kind, and `want` came from this same `len`: the
+    // memory made is never dropped here under the lock.)
     let (cut, spare) = q.cut(len, Some(made)).ok()?;
     // The arena is in the queue: those that waited for it may cut from it.
     drop(create);
