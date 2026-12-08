@@ -58,6 +58,7 @@ unsafe extern "C" {
         desc: *const D3D12_RESOURCE_DESC,
         state: i32,
         grow: i32,
+        small_candidate: i32,
         texture: *mut *mut c_void,
         bytes: *mut u64,
         how: *mut u32,
@@ -144,6 +145,7 @@ pub(crate) fn texture(
             desc,
             state.0,
             grow.into(),
+            small_candidate(&*desc).into(),
             &mut texture,
             &mut bytes,
             &mut how,
@@ -174,6 +176,24 @@ pub(crate) fn texture(
     crate::made::at("texture placed in a heap", bytes);
     // SAFETY: a reference the call gave us.
     Some(unsafe { ID3D12Resource::from_raw(texture) })
+}
+
+fn small_candidate(desc: &D3D12_RESOURCE_DESC) -> bool {
+    let Some((bytes, block)) = crate::resource::element(desc.Format.0 as u32) else { return true };
+    desc.Width.div_ceil(block).checked_mul(u64::from(desc.Height).div_ceil(block))
+        .and_then(|count| count.checked_mul(bytes)).is_some_and(|minimum| minimum <= 65536)
+}
+
+#[test]
+fn small_alignment_counts_one_slice_not_the_array() {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+    let mut desc = D3D12_RESOURCE_DESC { Width: 128, Height: 128, DepthOrArraySize: 100,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM, ..Default::default() };
+    assert!(small_candidate(&desc));
+    desc.Width += 1;
+    assert!(!small_candidate(&desc));
+    desc.Width = u64::MAX;
+    assert!(!small_candidate(&desc));
 }
 
 /// The bytes of the heaps on the card and, of them, those in pieces taken
