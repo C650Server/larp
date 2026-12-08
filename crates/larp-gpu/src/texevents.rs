@@ -5460,6 +5460,11 @@ mod read_late_tests {
         assert!(matches!(*state.lock().unwrap(), Bytes::Dropped));
         assert_eq!(drop_for_release(&state, &settled), None);
     }
+}
+
+#[cfg(test)]
+mod queue_flags_tests {
+    use super::*;
 
     fn dummy_hosted() -> Arc<Hosted> {
         Arc::new(Hosted {
@@ -5473,6 +5478,7 @@ mod read_late_tests {
             left: AtomicBool::new(false),
             entries: std::sync::atomic::AtomicU32::new(0),
             rest: SHADER_READ,
+            make_lock: Mutex::new(()),
             #[cfg(feature = "diagnostics")]
             present: std::sync::atomic::AtomicU32::new(0),
         })
@@ -5494,7 +5500,7 @@ mod read_late_tests {
         with_registry(|r| {
             r.by_address.entry(addr).or_default().push((handle, hosted.clone()));
         });
-        let _ = release(addr, 0x1000, RELEASES);
+        let _ = release(addr, 0x1000, at::RELEASES);
 
         assert!(
             QUEUE_HAS_WORK.load(Acquire),
