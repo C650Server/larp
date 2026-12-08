@@ -1839,6 +1839,16 @@ mod queue_tests {
         lanes.finish(&resumed, Ok(()));
     }
 
+    /// One at a time for the tests that hand out a mip buffer. They ask
+    /// `larp_gpu::mips` what lies at their buffer's address after it is
+    /// freed, and that table is the process's: run together, one test's new
+    /// buffer can be given the address another's has just left, which then
+    /// reads as a buffer where the test expects the title's own memory.
+    fn mip_buffers() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        ONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn mip_handle_with_buffer(len: u64) -> (u64, *mut u8) {
         let handle = larp_gpu::mips::hand_out(&larp_gpu::mips::Range {
             kind: larp_gpu::mips::Kind::Whole,
@@ -1863,6 +1873,7 @@ mod queue_tests {
 
     #[test]
     fn close_lane_releases_unsubmitted_mip_destinations() {
+        let _one = mip_buffers();
         let q = queue_for_test();
         let (handle, ptr) = mip_handle_with_buffer(64);
         let req = Request {
@@ -1894,6 +1905,7 @@ mod queue_tests {
 
     #[test]
     fn close_lane_releases_submitted_unstarted_mip_destinations() {
+        let _one = mip_buffers();
         let q = queue_for_test();
         let (handle, ptr) = mip_handle_with_buffer(64);
         let scheduler = scheduler().unwrap();
@@ -1949,6 +1961,7 @@ mod queue_tests {
 
     #[test]
     fn enqueue_on_closed_queue_releases_mip_destination() {
+        let _one = mip_buffers();
         let q = queue_for_test();
         close(q);
 
