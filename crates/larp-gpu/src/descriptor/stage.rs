@@ -2613,6 +2613,7 @@ mod tests {
                 #[cfg(feature = "diagnostics")]
                 why: 0,
             },
+            is_texture: super::host::is_texture_view(&view),
             view,
             key,
             range: view_range,
