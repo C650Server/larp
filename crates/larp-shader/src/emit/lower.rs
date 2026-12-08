@@ -47,6 +47,20 @@ pub(super) fn legacy_mul_forms_enabled() -> bool {
     })
 }
 
+/// Skip the two-zero sign disambiguation on `fmax`/`fmin` when at least one
+/// operand is a non-zero constant (`LARP_MINMAX_NONZERO=0` to disable; on by default).
+pub(super) fn minmax_nonzero_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_MINMAX_NONZERO").is_none_or(|v| v != "0"))
+}
+
+/// Collapse `med3(x, lo, hi)` with two normal/infinite non-zero bounds into
+/// `min(max(x, lo), hi)` (`LARP_MED3_CLAMP=0` to disable; on by default).
+pub(super) fn med3_clamp_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_MED3_CLAMP").is_none_or(|v| v != "0"))
+}
+
 /// How an interpolation evaluates an input channel.
 #[derive(Debug, Clone, Copy)]
 enum Eval {
@@ -5043,6 +5057,12 @@ impl<'a> Lower<'a> {
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
+        let nonzero = |m: &crate::emit::bitcode::Module, v: V| {
+            m.float_k(v).is_some_and(|k| k.to_bits() & 0x7FFF_FFFF != 0)
+        };
+        if minmax_nonzero_enabled() && (nonzero(&self.s.m, a) || nonzero(&self.s.m, b)) {
+            return r;
+        }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
@@ -5307,6 +5327,11 @@ impl<'a> Lower<'a> {
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
         let c = self.cur;
+        if med3_clamp_enabled()
+            && let Some(r) = self.med3_clamp(a, b, third)
+        {
+            return r;
+        }
         let lo = self.binary(36, a, b);
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
@@ -5318,6 +5343,27 @@ impl<'a> Lower<'a> {
         let nan_ab = self.s.m.bin(c, Bin::Or, nan_a, nan_b);
         let nan = self.s.m.bin(c, Bin::Or, nan_ab, nan_3);
         self.s.m.select(c, nan, least, median)
+    }
+
+    /// Exact clamp lowering when two operands of `v_med3_f32` are non-zero,
+    /// non-denormal, non-NaN constants: `min(max(x, lo), hi)`.
+    fn med3_clamp(&mut self, a: V, b: V, third: V) -> Option<V> {
+        let k = [a, b, third].map(|v| self.s.m.float_k(v).map(f32::to_bits));
+        let (x, c1, c2) = match k {
+            [None, Some(p), Some(q)] => (a, p, q),
+            [Some(p), None, Some(q)] => (b, p, q),
+            [Some(p), Some(q), None] => (third, p, q),
+            _ => return None,
+        };
+        let odd = |k: u32| k & 0x7FFF_FFFF > 0x7F80_0000 || k & 0x7F80_0000 == 0;
+        if odd(c1) || odd(c2) {
+            return None;
+        }
+        let key = |k: u32| if k & 0x8000_0000 != 0 { !k } else { k | 0x8000_0000 };
+        let (lo, hi) = if key(c1) <= key(c2) { (c1, c2) } else { (c2, c1) };
+        let (lo, hi) = (self.s.m.f32(lo), self.s.m.f32(hi));
+        let t = self.binary(35, x, lo);
+        Some(self.binary(36, t, hi))
     }
 
     /// `a - floor(a)`, which on the hardware never reaches 1.0: where it
