@@ -1,8 +1,7 @@
-//! Environment-variable feature flags for GPU CPU-overhead optimizations,
-//! for A/B tests without rebuilding. Most default to ON (set `<FLAG>=0` or
-//! `<FLAG>=off` to disable one, [`env_bool`]); those still on trial default
-//! to OFF (set `<FLAG>=1`, [`env_bool_off`]). Each says its state once, at
-//! info level.
+//! Environment-variable feature flags for GPU CPU-overhead optimizations.
+//! Every optimization defaults to ON; set `<FLAG>=0` or `<FLAG>=off` to
+//! disable it for A/B testing without rebuilding. Each says its state once,
+//! at info level.
 
 use std::sync::OnceLock;
 
@@ -23,17 +22,6 @@ fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
         .and_then(|v| v.to_str())
         .map(str::trim)
         .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
-}
-
-/// A switch that is off by default, read with `larp_core::switch`'s words
-/// and said once at info level.
-#[inline]
-pub(crate) fn env_bool_off(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
-    *cell.get_or_init(|| {
-        let on = larp_core::switch::on(var);
-        tracing::info!(on, "perf: {label} ({var})");
-        on
-    })
 }
 
 #[inline]
@@ -80,25 +68,25 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
-/// `LARP_UPLOAD_SINGLEFLIGHT=1` (off by default): of the threads that find no upload arena with room
+/// `LARP_UPLOAD_SINGLEFLIGHT` (on by default; `0` to disable): of the threads that find no upload arena with room
 /// (`texevents::upload_then`), one makes it and the others wait for it, not each their own (a
 /// burst of 12 to 14 heaps of 128 MiB, 1.6 s of `CreateHeap`, nearly all let go again).
 #[inline]
 pub(crate) fn upload_singleflight() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool_off(&ON, "LARP_UPLOAD_SINGLEFLIGHT", "one upload arena made at a time")
+    env_bool(&ON, "LARP_UPLOAD_SINGLEFLIGHT", "one upload arena made at a time")
 }
 
-/// `LARP_UPLOAD_AHEAD=1` (off by default): the next upload arena of `texevents` is made on a thread
-/// of its own when the current one is three quarters used, and a heap of `crate::heaps` for upload
-/// memory is made ahead when no other has a 32 MiB piece free.
+/// `LARP_UPLOAD_AHEAD` (on by default; `0` to disable): the next upload arena of `texevents` is made
+/// by `crate::ahead`'s thread when the current one is three quarters used, and a heap of `crate::heaps`
+/// for upload memory is made ahead when no other has a 32 MiB piece free; emptied ones are kept.
 #[inline]
 pub(crate) fn upload_ahead() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool_off(&ON, "LARP_UPLOAD_AHEAD", "upload memory made ahead and kept")
+    env_bool(&ON, "LARP_UPLOAD_AHEAD", "upload memory made ahead and kept")
 }
 
-/// `LARP_COPIES_PLACED=1` (off by default): the card's copies of buffer
+/// `LARP_COPIES_PLACED` (on by default; `0` to disable): the card's copies of buffer
 /// objects (`Shadow::uploaded_copy`) are placed with other copies in heaps of
 /// `crate::ownedslab`, made ahead by `crate::ahead`'s thread, instead of each
 /// a committed buffer made resident at a title thread's bind; and no copy's
@@ -106,7 +94,7 @@ pub(crate) fn upload_ahead() -> bool {
 #[inline]
 pub(crate) fn copies_placed() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool_off(&ON, "LARP_COPIES_PLACED", "copies placed in heaps made ahead")
+    env_bool(&ON, "LARP_COPIES_PLACED", "copies placed in heaps made ahead")
 }
 
 #[cfg(test)]
