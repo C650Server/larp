@@ -146,6 +146,42 @@ static RETIRED_QUEUED: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomi
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Submission number pending GPU completion between a present and the next
+/// frame's draw lists when `LARP_PRESENT_WAIT=3` (prevents cross-frame view
+/// slot overwrites while keeping upload copies overlapped, see #433).
+static PRESENT_PENDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn present_wait_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("LARP_PRESENT_WAIT").ok().as_deref().map(str::trim) {
+            Some("1") => 1,
+            Some("3") => 3,
+            _ => 0,
+        };
+        if mode != 0 {
+            tracing::info!(mode, "host: LARP_PRESENT_WAIT enabled");
+        }
+        mode
+    })
+}
+
+fn note_present_wait(flown: u64) {
+    match present_wait_mode() {
+        1 => relay_wait(WHY_SYNC, |_| FINISHED.load(Ordering::Acquire) >= flown),
+        3 => PRESENT_PENDING.store(flown, Ordering::Release),
+        _ => {}
+    }
+}
+
+fn drain_present_wait() {
+    if present_wait_mode() == 3 {
+        let flown = PRESENT_PENDING.swap(0, Ordering::AcqRel);
+        if flown != 0 {
+            relay_wait(WHY_SYNC, |_| FINISHED.load(Ordering::Acquire) >= flown);
+        }
+    }
+}
 /// Packed pre-[`STARTED`] registration and idle retire-gate state:
 /// - bits `0..40` (`& REG_TOKEN_MASK`): monotonic submit registration token issued atomically
 ///   with the active pre-[`STARTED`] submitter count increment on [`enter_submit_guard`] entry;
@@ -11124,6 +11160,9 @@ impl Host {
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
+        if late {
+            drain_present_wait();
+        }
         self.sends_signal(&mut submitted, late);
         let prepared = std::time::Instant::now();
         // What the lists touch, kept with the flight for the other queue's
@@ -17089,6 +17128,7 @@ impl Host {
                 }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
+                    note_present_wait(flown);
                 }
             }
             p.meter.frame(p.hwnd);
