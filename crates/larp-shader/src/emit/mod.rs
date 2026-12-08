@@ -824,6 +824,11 @@ thread_local! {
     pub(super) static WIDENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+fn exact_lds_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_EXACT_LDS").is_none_or(|v| v != "0"))
+}
+
 /// `LARP_WAVE_FOLDED_REPORT=1`: a `LARP-FOLD` line on stderr for each program the fold
 /// is tried on (not part of the translation).
 fn fold_report() -> bool {
@@ -951,12 +956,17 @@ fn folded(c: &Container, native: &NativeProgram) -> Result<(HostShader, Option<u
     let _rules = by_hash::enter(by_hash::Rules::default());
     let _hash = by_hash::enter_hash(0);
     let _lowering = by_hash::enter_lowering(by_hash::Lowering::default());
+    let with_lds = |f: &dyn Fn() -> Result<(HostShader, Option<u32>), ShaderError>| {
+        if exact_lds_enabled() { lower::with_exact_lds(f) } else { f() }
+    };
     let emitted = lower::with_folded(|| {
-        ir::with_gone(false, || match emit_program(c, &f, &p, &st, &io, &res) {
-            Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
-                lower::with_measured_descriptors(|| emit_program(c, &f, &p, &st, &io, &res))
-            }
-            r => r,
+        with_lds(&|| {
+            ir::with_gone(false, || match emit_program(c, &f, &p, &st, &io, &res) {
+                Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
+                    lower::with_measured_descriptors(|| emit_program(c, &f, &p, &st, &io, &res))
+                }
+                r => r,
+            })
         })
     });
     lower::take_needs();

@@ -1260,11 +1260,35 @@ fn programs_of_more_than_127_vgprs_are_left_to_the_other_forms() {
     check(&out, 64, 2, |t, j| if j == 0 { if t == 50 { 1040 } else { 1000 + t as u32 } } else { 1040 }, &["v121", "readlane 40"]);
 }
 
-/// `LARP_WAVE_FOLDED` and its lists change what a program translates to: the shader cache
-/// keys on them.
+/// `LARP_WAVE_FOLDED`, `LARP_EXACT_LDS`, and fold lists change what a program translates to:
+/// the shader cache keys on them.
 #[test]
 fn the_fold_switches_are_part_of_the_translation() {
-    for s in ["LARP_WAVE_FOLDED", "LARP_WAVE_FOLDED_ONLY", "LARP_WAVE_FOLDED_SKIP"] {
+    for s in ["LARP_EXACT_LDS", "LARP_WAVE_FOLDED", "LARP_WAVE_FOLDED_ONLY", "LARP_WAVE_FOLDED_SKIP"] {
         assert!(crate::SWITCHES.contains(&s), "{s}");
     }
+}
+
+/// `lower::with_exact_lds` (enabled by default in `super::folded` via `LARP_EXACT_LDS`)
+/// emits ordered LDS barriers (`lds_meetings`) on folded wave64 compute programs with LDS.
+#[test]
+fn folded_lds_with_exact_lds_emits_ordered_barriers() {
+    let mut c = Code::default();
+    c.vop2("v_lshlrev_b32", 4, int(2), 0); // byte offset = lane * 4
+    c.ds("ds_write_b32", 0, 4, 0);
+    c.vop2("v_xor_b32", 5, int(1), 0);
+    c.vop2("v_lshlrev_b32", 5, int(2), 5);
+    c.ds("ds_read_b32", 6, 5, 0);
+    c.store(6, 4, 0);
+    let words = c.words();
+    let n = native(&words, 64, 16);
+    let (f, _) = crate::fold::fold(&n).expect("fold");
+    let p = crate::spill::build(&f).expect("spill");
+    let st = structure::structure(&p).expect("structure");
+    let plain = lowered(&f, &p, &st);
+    let exact = super::lower::with_exact_lds(|| lowered(&f, &p, &st));
+    let auto_folded = folded(&n);
+    assert_eq!(plain.lds_meetings, [0, 0]);
+    assert!(exact.lds_meetings[0] >= 4, "expected ordered LDS barriers, got {:?}", exact.lds_meetings);
+    assert_eq!(auto_folded.lds_meetings, exact.lds_meetings);
 }

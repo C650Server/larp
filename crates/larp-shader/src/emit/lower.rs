@@ -2314,6 +2314,8 @@ pub fn set_host_max_wave(lanes: u32) {
 thread_local! {
     /// See [`with_folded`].
     static FOLDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_exact_lds`].
+    static EXACT_LDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Runs `f` lowering a console wave64 program folded into a wave32 one (`crate::fold`,
@@ -2325,6 +2327,17 @@ pub(super) fn with_folded<R>(f: impl FnOnce() -> R) -> R {
     let was = FOLDED.replace(true);
     let r = f();
     FOLDED.set(was);
+    r
+}
+
+/// Lowers a folded program (`with_folded`) with LDS accesses ordered across lanes
+/// (`LARP_EXACT_LDS`): a group barrier before each LDS access in uniform blocks, and an
+/// LDS fence before divergent ones, preventing independent-thread-scheduling reordering
+/// on wave32 GPUs (e.g. NVIDIA Ada/Blackwell).
+pub(super) fn with_exact_lds<R>(f: impl FnOnce() -> R) -> R {
+    let was = EXACT_LDS.replace(true);
+    let r = f();
+    EXACT_LDS.set(was);
     r
 }
 
@@ -2959,6 +2972,16 @@ impl<'a> Lower<'a> {
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
+            }
+            if FOLDED.get()
+                && EXACT_LDS.get()
+                && s.lds_dwords > 0
+                && !split_lds
+                && let Some(all) = fixed.whole_blocks(x.st)
+            {
+                split_lds = true;
+                let n = all.len();
+                lds_meet = Some((all.to_vec(), vec![Meetings::default(); n]));
             }
         }
         let mut no_barrier = HashSet::new();
@@ -7565,9 +7588,10 @@ impl<'a> Lower<'a> {
         } else {
             None
         };
+        let is_ds_mem = matches!(inst.fields, Fields::Ds { .. })
+            && !(name.starts_with("ds_swizzle") || name.contains("permute"));
         let mut lds_barrier = self.split_lds
-            && matches!(inst.fields, Fields::Ds { .. })
-            && !(name.starts_with("ds_swizzle") || name.contains("permute"))
+            && is_ds_mem
             && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b]);
         if lds_barrier {
             // (not before a read where no write lies since they met, `lds_left_out`)
@@ -7575,7 +7599,13 @@ impl<'a> Lower<'a> {
             self.lds_counts[usize::from(left)] += 1;
             lds_barrier = !left;
         }
-        if live.is_none() || lds_barrier {
+        let lds_fence = !lds_barrier
+            && FOLDED.get()
+            && EXACT_LDS.get()
+            && self.split_lds
+            && is_ds_mem
+            && self.lds_meet.as_ref().is_some_and(|(all, _)| !all[b]);
+        if live.is_none() || lds_barrier || lds_fence {
             self.close_span();
         }
         if lds_barrier {
@@ -7585,6 +7615,10 @@ impl<'a> Lower<'a> {
             let mode = self.s.m.i32(MEETING_MODE);
             let void = self.s.t.void;
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        } else if lds_fence {
+            // Divergent folded block: order LDS without stalling threads not in EXEC.
+            let (fence, void) = (self.s.m.i32(8), self.s.t.void);
+            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
         }
         if let Some(live) = live {
             let r = match &inst.fields {

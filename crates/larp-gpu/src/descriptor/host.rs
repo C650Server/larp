@@ -3969,7 +3969,7 @@ pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 
 /// How a shader takes the channels of a view's format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Channels {
+pub(crate) enum Channels {
     /// Float and normalized formats (`FLOAT`, `UNORM`, `SNORM`, sRGB).
     Float,
     /// `UINT`.
@@ -3983,7 +3983,7 @@ enum Channels {
 /// `twin_uav` and `typeless_as_float` show them); a stencil plane is
 /// unsigned. `None` for no format, and for block-compressed, video and
 /// other formats no unordered or buffer view has.
-fn channels(format: u32) -> Option<Channels> {
+pub(crate) fn channels(format: u32) -> Option<Channels> {
     Some(match crate::resource::pc_format(format) {
         // UINT, then SINT (as `view_kind`), with the stencil planes.
         3 | 7 | 12 | 17 | 22 | 25 | 30 | 36 | 42 | 47 | 50 | 57 | 62 => Channels::Unsigned,
@@ -3993,6 +3993,19 @@ fn channels(format: u32) -> Option<Channels> {
         1..=65 | 67 | 85..=93 | 115..=117 => Channels::Float,
         _ => return None,
     })
+}
+
+/// Whether two title texture view formats share a compatible shader channel
+/// class: exact match, or both float/normalized (including block-compressed
+/// color formats), never mixing integer (`UINT`/`SINT`) and float views.
+pub(crate) fn compatible_channel_class(a: u32, b: u32) -> bool {
+    if a == b {
+        return true;
+    }
+    a != 0
+        && b != 0
+        && !matches!(channels(a), Some(Channels::Unsigned | Channels::Signed))
+        && !matches!(channels(b), Some(Channels::Unsigned | Channels::Signed))
 }
 
 /// The format the title names for unordered view `view`: its description's,

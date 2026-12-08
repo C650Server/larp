@@ -2044,7 +2044,14 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         let diag = ();
         // Held on what it shows (below), or made of `texture` and noted so.
         let early = if class == SHOWED_SAME { None } else { exposure(&new) };
-        let keep = early.is_some() && matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED | SHOWED_NOTHING);
+        let keep = early.is_some()
+            && should_keep_swap(
+                keep_shown(),
+                class,
+                showing.map(|(s, _)| (&s.key, &s.view)),
+                &new_key,
+                desc,
+            );
         if !keep {
             r.show(handle, view, &texture);
         }
@@ -2108,12 +2115,14 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
     }
     if let Some(h) = held.as_mut().and_then(|h| h.remove(&handle)) {
         HOLDING.fetch_sub(1, Relaxed);
+        let same_hosted = Arc::ptr_eq(&h.hosted, &new);
         match class {
             SHOWED_IN_PLACE | SHOWED_MOVED => h.flipped(),
             SHOWED_NOTHING if h.nothing => h.flipped(),
             SHOWED_NOTHING => h.given_up(GAVE_UP_NOTHING),
             // (The same texture: a later record names what it waited for.)
             SHOWED_SAME => h.flipped(),
+            SHOWED_COPIED | SHOWED_OTHER if same_hosted => h.flipped(),
             _ => h.given_up(GAVE_UP_OTHER),
         }
     }
@@ -2167,6 +2176,60 @@ fn same_texture(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new: 
         && small[5] == 0
         && (big[4] >> shift).max(1) == small[4]
         && (big[6] >> shift).max(1) == small[6]
+}
+
+/// Whether a slot written with an uncopied registry texture (`SHOWED_OTHER` /
+/// `SHOWED_COPIED`) keeps showing its old texture while the copy finishes
+/// (`LARP_KEEP_SHOWN`, default 1): 0: never (only in-place/moved/null);
+/// 1: keep copied same textures or compatible views with exact format match;
+/// 2: also keep swapped textures of the same dimension, slice range, and
+/// compatible channel class (e.g. `BC1` <-> `BC7` streaming pool swaps).
+fn keep_shown() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        std::env::var("LARP_KEEP_SHOWN")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1)
+    })
+}
+
+fn compatible_view(old: &[u32; 10], new: &[u32; 16], same_format: bool) -> bool {
+    let dimension = new[1];
+    if old[1] != dimension || !matches!(dimension, 4 | 5 | 8 | 9 | 10) {
+        return false;
+    }
+    if matches!(dimension, 5 | 10) && (old[6], old[7]) != (new[6], new[7]) {
+        return false;
+    }
+    if same_format {
+        old[0] == new[0]
+    } else {
+        crate::descriptor::host::compatible_channel_class(old[0], new[0])
+    }
+}
+
+/// Whether `hold` keeps showing the slot's previous contents when `new`'s
+/// upload is not yet ordered before every reader.
+fn should_keep_swap(
+    mode: u8,
+    class: usize,
+    old: Option<(&[u32; 14], &[u32; 10])>,
+    new_key: &[u32; 14],
+    desc: &[u32; 16],
+) -> bool {
+    match class {
+        SHOWED_IN_PLACE | SHOWED_MOVED | SHOWED_NOTHING => true,
+        SHOWED_COPIED | SHOWED_OTHER if mode >= 1 => {
+            let Some((old_key, old_view)) = old else {
+                return false;
+            };
+            same_texture(old_key, old_view, new_key, desc)
+                || same_but_place(old_key, old_view, new_key, desc)
+                || compatible_view(old_view, desc, mode < 2)
+        }
+        _ => false,
+    }
 }
 
 /// The held slots whose texture's copy now runs before every list that can
@@ -4906,5 +4969,71 @@ pub mod mips {
                  levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key_2d(w: u32, h: u32, fmt: u32, mips: u32) -> [u32; 14] {
+        let mut k = [0u32; 14];
+        k[0] = 3; // Texture2D
+        k[4] = w;
+        k[6] = h;
+        k[7] = (mips << 16) | 1;
+        k[8] = fmt;
+        k
+    }
+
+    fn view_2d(fmt: u32, dim: u32) -> [u32; 10] {
+        let mut v = [0u32; 10];
+        v[0] = fmt;
+        v[1] = dim;
+        v[5] = u32::MAX;
+        v
+    }
+
+    fn desc_2d(fmt: u32, dim: u32) -> [u32; 16] {
+        let mut d = [0u32; 16];
+        d[0] = fmt;
+        d[1] = dim;
+        d[5] = u32::MAX;
+        d
+    }
+
+    #[test]
+    fn keep_shown_swap_policy() {
+        let ok = key_2d(512, 512, 71, 9);
+        let nk = key_2d(1024, 1024, 98, 10);
+        let ov_bc1 = view_2d(71, 4);
+        let nd_bc1 = desc_2d(71, 4);
+        let nd_bc7 = desc_2d(98, 4);
+        let nd_uint = desc_2d(30, 4);
+        let nd_3d = desc_2d(71, 8);
+
+        assert!(should_keep_swap(0, SHOWED_IN_PLACE, Some((&ok, &ov_bc1)), &nk, &nd_bc7));
+        assert!(should_keep_swap(0, SHOWED_NOTHING, None, &nk, &nd_bc7));
+        assert!(!should_keep_swap(0, SHOWED_OTHER, Some((&ok, &ov_bc1)), &nk, &nd_bc1));
+        assert!(!should_keep_swap(0, SHOWED_COPIED, Some((&ok, &ov_bc1)), &nk, &nd_bc1));
+
+        // Mode 1 holds exact-format swaps and copied descriptors of same format/dim.
+        assert!(should_keep_swap(1, SHOWED_OTHER, Some((&ok, &ov_bc1)), &nk, &nd_bc1));
+        assert!(should_keep_swap(1, SHOWED_COPIED, Some((&ok, &ov_bc1)), &nk, &nd_bc1));
+        assert!(!should_keep_swap(1, SHOWED_OTHER, Some((&ok, &ov_bc1)), &nk, &nd_bc7));
+
+        // Mode 2 also holds cross-BC float swaps (BC1 <-> BC7), but never mixes dims or int/float.
+        assert!(should_keep_swap(2, SHOWED_OTHER, Some((&ok, &ov_bc1)), &nk, &nd_bc7));
+        assert!(!should_keep_swap(2, SHOWED_OTHER, Some((&ok, &ov_bc1)), &nk, &nd_uint));
+        assert!(!should_keep_swap(2, SHOWED_OTHER, Some((&ok, &ov_bc1)), &nk, &nd_3d));
+
+        // Array slice mismatch must not be held across incompatible slice ranges.
+        let mut ov_arr = view_2d(71, 5);
+        ov_arr[6] = 0;
+        ov_arr[7] = 6;
+        let mut nd_arr = desc_2d(71, 5);
+        nd_arr[6] = 0;
+        nd_arr[7] = 12;
+        assert!(!should_keep_swap(2, SHOWED_OTHER, Some((&ok, &ov_arr)), &nk, &nd_arr));
     }
 }

@@ -479,6 +479,13 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
     parallelism.max(1).min(memory_cap(ram_gib))
 }
 
+fn dstorage_normal_workers(workers: usize) -> usize {
+    // Keep a small share (2..=8) at normal priority when workers share cores
+    // with frame threads so write-watch/guard locks are not preempted during
+    // camera turns.
+    (workers / 4).clamp(2, 8).min(workers)
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
@@ -514,15 +521,17 @@ fn scheduler() -> Option<&'static Scheduler> {
             .and_then(|s| s.trim().parse::<usize>().ok())
             .map(|n| n.clamp(1, 64))
             .unwrap_or(default_workers);
+        let normal_workers = dstorage_normal_workers(workers);
         let started = (0..workers)
-            .filter(|i| {
+            .filter(|&i| {
+                let normal = i < normal_workers;
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || work(scheduler, normal))
                     .is_ok()
             })
             .count();
-        tracing::debug!(workers = started, "dstorage: workers");
+        tracing::debug!(workers = started, normal_workers, "dstorage: workers");
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -555,14 +564,17 @@ fn depth_now() -> (usize, usize) {
 }
 
 /// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+fn work(scheduler: &'static Scheduler, normal_priority: bool) {
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
-    unsafe {
-        windows_sys::Win32::System::Threading::SetThreadPriority(
-            windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
-        );
+    if !normal_priority {
+        // SAFETY: pseudo-handle is valid for the current thread; keep excess
+        // decompression workers below title threads while normal_workers avoid lock inversion.
+        unsafe {
+            windows_sys::Win32::System::Threading::SetThreadPriority(
+                windows_sys::Win32::System::Threading::GetCurrentThread(),
+                windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+            );
+        }
     }
     let mut lanes = scheduler.lock();
     loop {
@@ -1525,6 +1537,10 @@ mod queue_tests {
         assert_eq!(dstorage_workers_for(None, 12), 8);
         assert_eq!(dstorage_workers_for(Some(32), 4), 4);
         assert_eq!(dstorage_workers_for(Some(16), 0), 1);
+        assert_eq!(dstorage_normal_workers(12), 3);
+        assert_eq!(dstorage_normal_workers(4), 2);
+        assert_eq!(dstorage_normal_workers(1), 1);
+        assert_eq!(dstorage_normal_workers(64), 8);
     }
 
     fn test_lanes(staging: u64) -> Lanes {
