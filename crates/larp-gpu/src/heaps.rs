@@ -317,8 +317,9 @@ pub(crate) fn make_upload_ahead() -> crate::ahead::Step {
     if !crate::ahead::ram_ok() {
         return Step::Done;
     }
-    // A make that fails lets a waiting arena go (the job's retries are capped, and a waiting arena
-    // stops the three-quarters cuts from asking): the next such cut asks for it again.
+    // A make that fails lets a waiting arena go (the job's retries are capped): the next
+    // three-quarters cut then asks for the arena itself again, not this job, as it does while one
+    // waits.
     let made = crate::host::host().and_then(|host| create(&host.device, Kind::Upload, false));
     let Some(heap) = made else {
         crate::texevents::upload_room_dropped();
