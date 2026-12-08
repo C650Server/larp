@@ -168,7 +168,7 @@ fn shader_heaps_change(f: impl FnOnce(&mut Vec<(u64, u64, usize)>)) {
 }
 
 /// The shader-visible heap holding `handle`, and the descriptor's index.
-fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
+pub(crate) fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
     // SAFETY: null, or a list published for the run.
     let heaps = unsafe { SHADER_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire).as_ref() }?;
     let &(_, _, at) = heaps
@@ -231,35 +231,34 @@ pub fn view_slot_freeing(handle: u64) {
 /// views (`desc_view_pool_free`), with no device call, and the first word
 /// of the slot's record, where our tag is, was cleared for it
 /// (`crate::slotfree`, which holds the slot back from the pool and lets the
-/// title's function store the free list's link there later). The record
-/// names no view from there on ([`view`]), and this is the only word of
-/// it: what keeps, from pass to pass, what a slot
-/// holding a buffer view reads (`crate::draw`'s pass over the buffer views
-/// shaders pick by index) is told the slot changed.
+/// title's function store the free list's link there later). Always counted
+/// in `FREED_SLOTS`; when `slotfree` is active, queuing the slot as changed
+/// for `crate::draw`'s heap-buffer pass is deferred until
+/// [`view_slot_returning`] so in-flight GPU work keeps reading the live
+/// descriptor and stride entry.
 pub fn view_slot_freed(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
     {
-        host.buffer_slot_freed(index);
+        host.buffer_slot_freed(index, !crate::slotfree::active());
     }
 }
 
 /// `crate::slotfree` is about to give the view slot at `handle` back to
-/// the title's pool: a host slot that still holds a host resource is made
-/// from its record, which names no view (null), and lets the resource go.
+/// the title's pool: a host slot that still holds a host resource, a made
+/// descriptor, or a buffer-slot registration is made from its record, which
+/// names no view (null), and lets the resource go.
 /// The lists that could pick the slot by an index have run by then, which
 /// is all the slot held the resource for, and no view is written in it
 /// until the pool has it again. A slot that showed a texture of
 /// `crate::texevents`' registry was made so just before
 /// (`crate::texevents::slot_returning`); this is for every other: without
 /// it a slot that showed a texture object held it until the pool handed the
-/// slot out again. The title releases every render-size target at a change
-/// of its settings and makes the new ones while the old slots still wait
-/// here, so in other slots, and the old targets' memory stayed.
+/// slot out again, and a freed buffer slot kept its stride/view until reused.
 pub(crate) fn view_slot_returning(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
-        && host.keeps(index)
+        && (host.keeps(index) || host.is_made(index) || host.is_buffer_slot(index))
     {
         mirror_now(handle);
     }
@@ -464,18 +463,15 @@ pub(crate) enum View {
 impl View {
     /// Whether the view reads buffer memory (constant buffers, buffer views
     /// of resources or of memory): such views get host slots only for
-    /// draws. So does an unordered-access view of a texture the title
-    /// placed, which gets no host view on any path (`host::make`).
+    /// draws.
     pub(crate) fn is_buffer(&self) -> bool {
         const BUFFER: u32 = 1;
         match self {
-            // A shader view of a texture the title placed has its host
-            // texture whenever its record is there: the registry's
-            // (`crate::texevents`), or the texture of the object at its
-            // memory (`host::placed_texture`), whose bytes come at that
-            // object's statements or from the card. Its slot is made at
-            // the write.
-            View::Placed(unordered, resource, _) => *unordered || resource[0] == BUFFER,
+            // A view of a texture the title placed has its host texture
+            // whenever its record is there: the registry's
+            // (`crate::texevents`), or the texture at its memory
+            // (`host::placed_texture`). Its slot is made at the write.
+            View::Placed(_, resource, _) => resource[0] == BUFFER,
             View::Constant(..) => true,
             View::Shader(r, _) | View::Unordered(r, _, _) => {
                 crate::resource::buffer_bytes(*r as This).is_some()
