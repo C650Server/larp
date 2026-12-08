@@ -14324,6 +14324,36 @@ impl Host {
         }
     }
 
+    /// [`Host::upload_buffer`] in the upload heaps there are only
+    /// (`crate::heaps::buffer_existing`): no heap is made for it and nothing
+    /// is committed; a mapping the host refuses is `Failed`. For memory made
+    /// ahead (`crate::texevents`).
+    #[track_caller]
+    pub(crate) fn upload_buffer_existing(&self, pool: Pool, size: u64) -> crate::heaps::Existing<(ID3D12Resource, *mut u8)> {
+        use crate::heaps::Existing;
+        let buffer = match crate::heaps::buffer_existing(
+            &self.device,
+            crate::heaps::Kind::Upload,
+            pool,
+            size,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            D3D12_RESOURCE_FLAG_NONE,
+        ) {
+            Existing::Placed(buffer) => buffer,
+            Existing::NoRoom => return Existing::NoRoom,
+            Existing::Failed => return Existing::Failed,
+        };
+        let mut data = std::ptr::null_mut();
+        // SAFETY: a live upload buffer, mapped whole.
+        if unsafe { buffer.Map(0, None, Some(&mut data)) }.is_err() {
+            return Existing::Failed;
+        }
+        MADE[0].fetch_add(1, Ordering::Relaxed);
+        MADE[1].fetch_add(size, Ordering::Relaxed);
+        note_buffer("upload", &buffer, size);
+        Existing::Placed((buffer, data.cast()))
+    }
+
     /// A buffer in the upload heap, mapped for writing, counted in `pool`
     /// (`crate::hostmem`).
     #[track_caller]

@@ -1062,9 +1062,12 @@ impl Queue {
         let spare = if self.arena.as_ref().is_none_or(|a| a.used + len > ARENA) {
             match made {
                 Some(Made::Arena(a)) => self.arena.replace(a).map(Made::Arena),
-                // `LARP_UPLOAD_AHEAD`: the one a thread of its own made meanwhile.
+                // `LARP_UPLOAD_AHEAD`: the one `crate::ahead`'s thread made meanwhile.
                 _ => match take_next() {
-                    Some(a) => self.arena.replace(a).map(Made::Arena),
+                    Some(a) => {
+                        crate::ahead::count(crate::ahead::counter::ARENA_TAKEN);
+                        self.arena.replace(a).map(Made::Arena)
+                    }
                     None => return Err(Want::Arena),
                 },
             }
@@ -1183,25 +1186,66 @@ fn take_next() -> Option<Arena> {
     NEXT.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
-/// `LARP_UPLOAD_AHEAD`: when the current arena is three quarters used, one is made on a thread of
-/// its own (once at a time, none if one is waiting already) and left in [`NEXT`].
+/// `LARP_UPLOAD_AHEAD`: when the current arena is three quarters used, `crate::ahead`'s thread is
+/// asked for the next ([`make_ahead`]), none if one is waiting already. Called under `QUEUE`:
+/// asking takes no lock.
 fn make_next() {
-    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !crate::perf_flags::upload_ahead()
-        || NEXT.lock().unwrap_or_else(|e| e.into_inner()).is_some()
-        || BUSY.swap(true, std::sync::atomic::Ordering::AcqRel)
-    {
-        return;
+    if crate::perf_flags::upload_ahead() && NEXT.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+        crate::ahead::want(crate::ahead::Job::Arena);
     }
-    let spawned = std::thread::Builder::new().name("larp-upload-arena".into()).spawn(|| {
-        // Let go on every way out, an unwind included, so a failed make does not stop the next.
-        let _busy = crate::heaps::ResetOnDrop(&BUSY);
-        if let Some(Made::Arena(a)) = make_upload(Want::Arena) {
-            *NEXT.lock().unwrap_or_else(|e| e.into_inner()) = Some(a);
+}
+
+/// Set while an arena made ahead waits for an upload heap with room ([`make_ahead`]).
+static ARENA_WAITING: AtomicBool = AtomicBool::new(false);
+
+/// An upload heap has an arena's room (one was made, or a piece given back): a waiting arena is
+/// asked for again (`crate::heaps`).
+pub(crate) fn upload_room() {
+    if ARENA_WAITING.swap(false, Relaxed) {
+        crate::ahead::want(crate::ahead::Job::Arena);
+    }
+}
+
+/// No upload heap will be made ahead (at the cap, or the kind refused): a waiting arena is let go;
+/// the storage threads make theirs as before, and the next three-quarters cut asks again.
+pub(crate) fn upload_room_dropped() {
+    ARENA_WAITING.store(false, Relaxed);
+}
+
+/// Whether an arena waits for an upload heap (for the RAM sample that finds RAM again).
+pub(crate) fn arena_waiting() -> bool {
+    ARENA_WAITING.load(Relaxed)
+}
+
+/// `crate::ahead`'s job: the next upload arena, placed in an upload heap there is, put in
+/// [`NEXT`]. With no room, it asks for a heap (made ahead, with its own back-off) and waits for it;
+/// it never makes one itself, nor commits. A placement or mapping the host refuses backs off.
+pub(crate) fn make_ahead() -> crate::ahead::Step {
+    use crate::ahead::Step;
+    use crate::heaps::Existing;
+    if NEXT.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        return Step::Done;
+    }
+    let Some(host) = crate::host::host() else { return Step::Failed };
+    match host.upload_buffer_existing(crate::hostmem::Pool::Upload, ARENA) {
+        Existing::Placed((buffer, data)) => {
+            crate::host::name(&buffer, || "texture events' upload memory".into());
+            let surplus = NEXT.lock().unwrap_or_else(|e| e.into_inner()).replace(Arena { buffer, data, used: 0 });
+            crate::ahead::count(if surplus.is_some() {
+                crate::ahead::counter::ARENA_SURPLUS
+            } else {
+                crate::ahead::counter::ARENA_AHEAD
+            });
+            drop(surplus);
+            Step::Done
         }
-    });
-    if spawned.is_err() {
-        BUSY.store(false, std::sync::atomic::Ordering::Release);
+        Existing::NoRoom => {
+            ARENA_WAITING.store(true, Relaxed);
+            crate::ahead::count(crate::ahead::counter::ARENA_WAITED);
+            crate::ahead::want(crate::ahead::Job::UploadHeap);
+            Step::Done
+        }
+        Existing::Failed => Step::Failed,
     }
 }
 

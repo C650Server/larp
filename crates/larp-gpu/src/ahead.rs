@@ -27,8 +27,15 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(usize)]
 pub(crate) enum Job {
-    /// Sample the figures the line says, and the host's RAM state.
-    Stats = 0,
+    /// The next upload arena of `crate::texevents`, placed in an upload heap there is.
+    Arena = 0,
+    /// A heap of upload memory of `crate::heaps`, made ahead.
+    UploadHeap = 1,
+    /// An emptied upload heap released (`crate::heaps`), one a pass.
+    Release = 2,
+    /// Sample the figures the line says, and the host's RAM state (and trim kept upload heaps
+    /// below its floor).
+    Stats = 3,
 }
 
 /// What a job did.
@@ -37,7 +44,6 @@ pub(crate) enum Step {
     /// All done.
     Done,
     /// More to do: asked again.
-    #[allow(dead_code)]
     More,
     /// Not allowed now (a budget refusal): run again after [`LATER`].
     #[allow(dead_code)]
@@ -58,7 +64,12 @@ const OVERDUE_MS: u64 = 250;
 /// The jobs and what runs them, in priority order: copies first (title
 /// threads wait for them), then the storage workers' upload memory, then
 /// releases and figures.
-const JOBS: [(Job, fn() -> Step); 1] = [(Job::Stats, sample)];
+const JOBS: [(Job, fn() -> Step); 4] = [
+    (Job::Arena, crate::texevents::make_ahead),
+    (Job::UploadHeap, crate::heaps::make_upload_ahead),
+    (Job::Release, crate::heaps::release_one),
+    (Job::Stats, sample),
+];
 const N: usize = JOBS.len();
 
 /// Per job, the only "asked" mark: the ms since the start ([`now_ms`]) of
@@ -240,7 +251,6 @@ static RAM_OK: AtomicBool = AtomicBool::new(false);
 
 /// [`RAM_OK`]: for decisions made under a lock, where the system call is
 /// not made.
-#[allow(dead_code)]
 pub(crate) fn ram_ok() -> bool {
     RAM_OK.load(Relaxed)
 }
@@ -321,7 +331,6 @@ static SAMPLED: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 const POOL_BLOCKS: usize = 0;
 const CARD_USED_MB: usize = 6;
 const CARD_TARGET_MB: usize = 7;
-#[allow(dead_code)]
 const PENDING_RELEASE_MB: usize = 8;
 const TAKEN: usize = 9;
 
@@ -329,7 +338,13 @@ const TAKEN: usize = 9;
 /// Allocator's pools, the card's budget), taken here so that the presenting
 /// thread's line only reads them.
 fn sample() -> Step {
-    let _ = sample_ram();
+    // RAM found again: an arena waiting for an upload heap the floor held back asks again.
+    if sample_ram() && crate::texevents::arena_waiting() {
+        want(Job::UploadHeap);
+    }
+    // Below the floor: kept empty upload heaps go, one a pass.
+    let trimmed = crate::perf_flags::upload_ahead() && !ram_ok() && crate::heaps::trim_one();
+    SAMPLED[PENDING_RELEASE_MB].store(crate::heaps::handed_bytes() >> 20, Relaxed);
     if let Some(pools) = crate::texheap::pool_blocks() {
         for (p, [count, bytes]) in pools.iter().enumerate() {
             SAMPLED[POOL_BLOCKS + 2 * p].store(*count, Relaxed);
@@ -341,7 +356,7 @@ fn sample() -> Step {
         SAMPLED[CARD_TARGET_MB].store(f.target() >> 20, Relaxed);
     }
     SAMPLED[TAKEN].store(1, Relaxed);
-    Step::Done
+    if trimmed { Step::More } else { Step::Done }
 }
 
 /// The line of what was made ahead, inline and committed, said by the
@@ -422,6 +437,27 @@ mod tests {
         // Once over, it runs.
         let past = now + Duration::from_millis(600);
         assert_eq!(next_job(&[900; N], 0, &later, &failed, past, 1600), Pick::Run(0));
+    }
+
+    #[test]
+    fn jobs_run_by_priority() {
+        let now = Instant::now();
+        let mut asked = [0; N];
+        asked[1] = 990;
+        asked[N - 1] = 995;
+        assert_eq!(next_job(&asked, 0, &[None; N], &[None; N], now, 1000), Pick::Run(1));
+    }
+
+    /// Two jobs asked again and again cannot keep a later one waiting: past `OVERDUE_MS` the oldest
+    /// ask goes first.
+    #[test]
+    fn an_overdue_ask_goes_first_the_oldest_first() {
+        let now = Instant::now();
+        let mut asked = [0; N];
+        asked[0] = 1990; // fresh, first by priority
+        asked[N - 2] = 1500; // overdue
+        asked[N - 1] = 1200; // overdue, older
+        assert_eq!(next_job(&asked, 0, &[None; N], &[None; N], now, 2000), Pick::Run(N - 1));
     }
 
     #[test]
