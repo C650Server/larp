@@ -212,6 +212,16 @@ pub fn defer(slot: u64) {
     // Register in WAITING before clearing the record's tag word so a concurrent
     // HostHeap::make_from that sees tag == 0 always observes waits(slot) == true
     // and preserves the live host descriptor until in-flight GPU work finishes.
+    //
+    // The record's stripe orders the two, not x86 store order. WAITING_COUNT's
+    // own Release pairs with the `fetch_sub` in `finish_send`; it is not what
+    // carries this. The insert and the increment are sequenced before the tag
+    // store below, which is made under `crate::descriptor::writing`: its guard
+    // counts the write done with a Release. `make_from` reads the tag through
+    // `crate::descriptor::read_record`, which returns only a stripe value with
+    // no write under way and none begun before its Acquire re-check. So a 0 it
+    // returns was read at or after this guard's Release, and the insert and
+    // the increment happen-before its `waits(slot)`.
     if WAITING
         .lock()
         .unwrap_or_else(|e| e.into_inner())
