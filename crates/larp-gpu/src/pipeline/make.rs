@@ -1,4 +1,4 @@
-﻿//! Host pipelines are made by workers, from the start on: every pipeline
+//! Host pipelines are made by workers, from the start on: every pipeline
 //! the list of an earlier run names ([`listed`], `super::created`) and
 //! every one the title creates is queued at once, and the title is kept at
 //! its menu until the queue is empty ([`holding_input`]), with the count
@@ -954,7 +954,7 @@ enum BudgetedWait {
 fn budgeted_wait(
     lasting: bool,
     is_quad_variant: bool,
-    dropped_once: bool,
+    _dropped_once: bool,
     budget: Option<Duration>,
     quad_variant_waits: bool,
 ) -> BudgetedWait {
@@ -964,10 +964,12 @@ fn budgeted_wait(
     if is_quad_variant && !quad_variant_waits {
         return BudgetedWait::SkipQuadVariant;
     }
+    // The budget is per frame, not per pipeline: a prior dropped draw must
+    // not make later frames wait without a limit.
     match budget {
-        Some(_) if !lasting && is_quad_variant => BudgetedWait::SkipQuadVariant,
-        Some(d) if !lasting && !dropped_once => BudgetedWait::Wait(d),
-        _ => BudgetedWait::DefaultPath,
+        Some(_) if is_quad_variant => BudgetedWait::SkipQuadVariant,
+        Some(d) => BudgetedWait::Wait(d),
+        None => BudgetedWait::DefaultPath,
     }
 }
 
@@ -995,8 +997,9 @@ fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
 }
 
 /// Opt-in per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for
-/// non-lasting graphics pipelines. `0` = zero-ms wait budget on first miss
-/// (never wait); unset keeps the default wait path.
+/// non-lasting graphics pipelines. The budget applies again on each frame
+/// until the pipeline is ready; a previously dropped draw does not disable
+/// later frame budgets. Unset or 0 keeps the default wait path.
 fn pipeline_wait_budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
     *BUDGET.get_or_init(|| {
@@ -3370,28 +3373,76 @@ mod tests {
     }
 
     #[test]
-    fn quad_mask_variants_skip_wait_budget_while_normal_pipelines_keep_dropped_once_guard() {
+    fn quad_mask_variants_skip_wait_budget_while_normal_pipelines_reapply_each_frame() {
         let b = Some(Duration::from_millis(8));
         // With LARP_QUAD_VARIANT_WAIT=1, an unset budget keeps the default path.
         for lasting in [false, true] {
             for is_quad in [false, true] {
                 for dropped_once in [false, true] {
-                    assert_eq!(budgeted_wait(lasting, is_quad, dropped_once, None, true), BudgetedWait::DefaultPath);
+                    assert_eq!(
+                        budgeted_wait(lasting, is_quad, dropped_once, None, true),
+                        BudgetedWait::DefaultPath
+                    );
                 }
             }
         }
         // Lasting pipelines keep the default wait path.
-        assert_eq!(budgeted_wait(true, false, false, b, true), BudgetedWait::DefaultPath);
-        assert_eq!(budgeted_wait(true, true, false, b, true), BudgetedWait::DefaultPath);
+        assert_eq!(
+            budgeted_wait(true, false, false, b, true),
+            BudgetedWait::DefaultPath
+        );
+        assert_eq!(
+            budgeted_wait(true, true, false, b, true),
+            BudgetedWait::DefaultPath
+        );
         // Non-lasting quad_mask variants skip spending wait budget (base fallback).
-        assert_eq!(budgeted_wait(false, true, false, b, true), BudgetedWait::SkipQuadVariant);
-        assert_eq!(budgeted_wait(false, true, true, b, true), BudgetedWait::SkipQuadVariant);
-        // Normal non-lasting pipelines spend budget once, then fall back to DefaultPath.
+        assert_eq!(
+            budgeted_wait(false, true, false, b, true),
+            BudgetedWait::SkipQuadVariant
+        );
+        assert_eq!(
+            budgeted_wait(false, true, true, b, true),
+            BudgetedWait::SkipQuadVariant
+        );
+        // Normal non-lasting pipelines get a fresh per-frame budget, even
+        // after an earlier frame dropped the draw.
         assert_eq!(
             budgeted_wait(false, false, false, b, true),
             BudgetedWait::Wait(Duration::from_millis(8))
         );
-        assert_eq!(budgeted_wait(false, false, true, b, true), BudgetedWait::DefaultPath);
+        assert_eq!(
+            budgeted_wait(false, false, true, b, true),
+            BudgetedWait::Wait(Duration::from_millis(8))
+        );
+    }
+
+    #[test]
+    fn synthetic_ab_caps_repeated_pso_wait_after_a_dropped_draw() {
+        fn synthetic_wait(decision: &BudgetedWait, worker_ready_after: Duration) -> Duration {
+            match decision {
+                BudgetedWait::Wait(d) => (*d).min(worker_ready_after),
+                BudgetedWait::DefaultPath => worker_ready_after,
+                BudgetedWait::SkipQuadVariant => Duration::ZERO,
+            }
+        }
+
+        let budget = Some(Duration::from_millis(8));
+        let legacy = BudgetedWait::DefaultPath;
+        let current = budgeted_wait(false, false, true, budget, true);
+
+        // Reproduce the issue's two worker-completion times. The old
+        // dropped-once path waits for the full compile; the fixed path is
+        // bounded by the configured per-frame budget.
+        for worker_ready_after in [Duration::from_millis(759), Duration::from_millis(539)] {
+            assert_eq!(
+                synthetic_wait(&legacy, worker_ready_after),
+                worker_ready_after
+            );
+            assert_eq!(
+                synthetic_wait(&current, worker_ready_after),
+                Duration::from_millis(8)
+            );
+        }
     }
 
     #[test]
