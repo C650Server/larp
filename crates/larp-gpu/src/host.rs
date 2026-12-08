@@ -2532,19 +2532,26 @@ pub(crate) fn host_cell() -> &'static OnceLock<Option<Host>> {
 }
 
 pub(crate) fn host() -> Option<&'static Host> {
-
-    HOST.get_or_init(|| match create() {
-        Ok(host) => {
-            require_shader_caps(&host.device);
-            require_ray_queries(&host.device);
-            Some(host)
-        }
-        Err(e) => {
-            tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
-            None
-        }
-    })
-    .as_ref()
+    let host = HOST
+        .get_or_init(|| match create() {
+            Ok(host) => {
+                require_shader_caps(&host.device);
+                require_ray_queries(&host.device);
+                Some(host)
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
+                None
+            }
+        })
+        .as_ref();
+    // The thread of memory made ahead starts once the host is published, so
+    // its first jobs find it (and the card's budget) there.
+    if host.is_some() {
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        STARTED.call_once(crate::ahead::start);
+    }
+    host
 }
 
 /// Whether the device supports `SV_Barycentrics`
@@ -14755,6 +14762,9 @@ impl Meter {
                 at(&steps, 1.0),
             );
         }
+        // With it, what memory was made ahead, inline and committed (atomics
+        // only; the figures were sampled off this thread).
+        crate::ahead::line();
         times.clear();
         self.intervals = times;
     }

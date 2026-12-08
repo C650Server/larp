@@ -210,6 +210,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             return None;
         }
     }
+    if kind == Kind::Upload {
+        crate::ahead::count(crate::ahead::counter::UPLOAD_HEAP_INLINE);
+    }
     let heap = create(device, kind)?;
     let mut free = BTreeMap::new();
     if HEAP > len {
@@ -338,6 +341,9 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
         crate::hostmem::heap_of_pieces_gone(place, HEAP);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
+        if kind == Kind::Upload as usize {
+            crate::ahead::count(crate::ahead::counter::UPLOAD_RELEASED);
+        }
         drop(h);
     }
 }

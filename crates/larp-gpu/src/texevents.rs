@@ -1142,6 +1142,10 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
         drop(g);
         create = Some(guard);
     }
+    crate::ahead::count(match want {
+        Want::Arena => crate::ahead::counter::ARENA_INLINE,
+        Want::Own(_) => crate::ahead::counter::OWN_UPLOAD,
+    });
     let made = make_upload(want)?;
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let q = g.get_or_insert_with(Queue::default);

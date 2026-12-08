@@ -315,6 +315,8 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     let buffer = host.uav_buffer(crate::hostmem::Pool::Copies, size);
     if buffer.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+    } else {
+        crate::ahead::count(crate::ahead::counter::CARD_COPY);
     }
     buffer
 }
@@ -2039,8 +2041,16 @@ impl Shadow {
             Some(buffer)
         });
         let buffer = match pooled {
-            Some(buffer) => buffer,
-            None => host()?.owned_title_buffer(size, None)?,
+            Some(buffer) => {
+                if slab.is_some() {
+                    crate::ahead::count(crate::ahead::counter::OWNED_PLACED);
+                }
+                buffer
+            }
+            None => {
+                crate::ahead::count(crate::ahead::counter::OWNED_COMMITTED);
+                host()?.owned_title_buffer(size, None)?
+            }
         };
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
         // SAFETY: a live buffer.
@@ -2205,6 +2215,10 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
+        crate::ahead::count(crate::ahead::counter::BO_COMMITTED);
+        if size > 1 << 20 {
+            crate::ahead::count(crate::ahead::counter::BO_LARGE);
+        }
         let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
