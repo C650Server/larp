@@ -4815,6 +4815,11 @@ enum Step {
 struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
+    /// Pre-merged per-copy write-watch spans `(shadow_ptr, from, to)` built
+    /// at [`HostList::close`] on recording threads so `Host::submit` skips
+    /// scanning thousands of `Step` entries on the submitting thread.
+    ask_spans: Vec<(usize, usize, usize)>,
+    ask_spans_ready: bool,
     uploads: Vec<ID3D12Resource>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
@@ -4901,6 +4906,8 @@ impl Deferred {
     fn clear(&mut self) {
         let Deferred {
             copies,
+            ask_spans,
+            ask_spans_ready,
             uploads,
             upload_bytes,
             kept,
@@ -4928,6 +4935,8 @@ impl Deferred {
         ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
         copies.reuse();
+        ask_spans.reuse();
+        *ask_spans_ready = false;
         uploads.reuse();
         *upload_bytes = 0;
         kept.reuse();
@@ -4951,6 +4960,118 @@ impl Deferred {
         #[cfg(feature = "diagnostics")]
         fed_reads.reuse();
         *ends_at_write = false;
+    }
+
+    /// Merges adjacent/overlapping `Step::Refresh` ranges within barrier-free
+    /// segments (`Step::Copy`, `Step::Run`, `Step::GpuWrite`) and precomputes
+    /// `ask_spans` on parallel recording threads at [`HostList::close`].
+    fn compact_refreshes(&mut self) {
+        self.ask_spans.clear();
+        self.ask_spans_ready = true;
+        if self.copies.is_empty() {
+            return;
+        }
+        let mut ask_map: FastMap<usize, (usize, usize)> = FastMap::default();
+        for step in &self.copies {
+            if let Step::Refresh(shadow, address, len, _) = step
+                && !shadow.unwatched()
+            {
+                let key = std::sync::Arc::as_ptr(shadow) as usize;
+                let end = address.saturating_add(*len);
+                let span = ask_map.entry(key).or_insert((*address, end));
+                *span = (span.0.min(*address), span.1.max(end));
+            }
+        }
+        if !ask_map.is_empty() {
+            self.ask_spans.reserve(ask_map.len());
+            for (ptr, (a, b)) in ask_map {
+                self.ask_spans.push((ptr, a, b));
+            }
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            let raw = std::mem::take(&mut self.copies);
+            let mut out: Vec<Step> = Vec::with_capacity(raw.len());
+            let mut seg_idx: FastMap<usize, usize> = FastMap::default();
+            let mut seg: Vec<Option<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>, Ask)>> = Vec::new();
+            let emit_one = |shadow: std::sync::Arc<crate::shadow::Shadow>,
+                            mut ranges: Vec<(usize, usize)>,
+                            ask: Ask,
+                            out: &mut Vec<Step>| {
+                if ranges.len() == 1 {
+                    let (a, b) = ranges[0];
+                    if b > a {
+                        out.push(Step::Refresh(shadow, a, b - a, ask));
+                    }
+                    return;
+                }
+                ranges.sort_unstable();
+                let mut cur: Option<(usize, usize)> = None;
+                for (a, b) in ranges {
+                    if b <= a {
+                        continue;
+                    }
+                    match &mut cur {
+                        Some(prev) if a <= prev.1 => prev.1 = prev.1.max(b),
+                        Some(prev) => {
+                            let (pa, pb) = *prev;
+                            out.push(Step::Refresh(shadow.clone(), pa, pb - pa, ask));
+                            *prev = (a, b);
+                        }
+                        None => cur = Some((a, b)),
+                    }
+                }
+                if let Some((pa, pb)) = cur {
+                    out.push(Step::Refresh(shadow, pa, pb - pa, ask));
+                }
+            };
+            let flush_all = |seg_idx: &mut FastMap<usize, usize>,
+                             seg: &mut Vec<Option<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>, Ask)>>,
+                             out: &mut Vec<Step>| {
+                for entry in seg.drain(..).flatten() {
+                    emit_one(entry.0, entry.1, entry.2, out);
+                }
+                seg_idx.clear();
+            };
+            for step in raw {
+                match step {
+                    Step::Refresh(shadow, address, len, ask) => {
+                        if len == 0 {
+                            continue;
+                        }
+                        let end = address.saturating_add(len);
+                        let key = std::sync::Arc::as_ptr(&shadow) as usize;
+                        match seg_idx.get(&key).copied() {
+                            Some(at) => {
+                                if let Some((_, ranges, _)) = &mut seg[at] {
+                                    ranges.push((address, end));
+                                }
+                            }
+                            None => {
+                                seg_idx.insert(key, seg.len());
+                                seg.push(Some((shadow, vec![(address, end)], ask)));
+                            }
+                        }
+                    }
+                    Step::GpuWrite(shadow, address, len) => {
+                        let key = std::sync::Arc::as_ptr(&shadow) as usize;
+                        if let Some(at) = seg_idx.remove(&key)
+                            && let Some((s, ranges, ask)) = seg[at].take()
+                        {
+                            emit_one(s, ranges, ask, &mut out);
+                        }
+                        out.push(Step::GpuWrite(shadow, address, len));
+                    }
+                    step @ (Step::Copy(..) | Step::Run(_)) => {
+                        flush_all(&mut seg_idx, &mut seg, &mut out);
+                        out.push(step);
+                    }
+                    other => out.push(other),
+                }
+            }
+            flush_all(&mut seg_idx, &mut seg, &mut out);
+            self.copies = out;
+        }
     }
 }
 
@@ -10901,14 +11022,22 @@ impl Host {
                 spans.reuse();
                 ranges.reuse();
                 for list in runs {
-                    for step in &list.deferred().copies {
-                        if let Step::Refresh(shadow, address, len, _) = step
-                            && !shadow.unwatched()
-                        {
-                            let span = spans
-                                .entry(std::sync::Arc::as_ptr(shadow) as usize)
-                                .or_insert((*address, *address + *len));
-                            *span = (span.0.min(*address), span.1.max(*address + *len));
+                    let deferred = list.deferred();
+                    if deferred.ask_spans_ready {
+                        for &(ptr, addr, end) in &deferred.ask_spans {
+                            let span = spans.entry(ptr).or_insert((addr, end));
+                            *span = (span.0.min(addr), span.1.max(end));
+                        }
+                    } else {
+                        for step in &deferred.copies {
+                            if let Step::Refresh(shadow, address, len, _) = step
+                                && !shadow.unwatched()
+                            {
+                                let span = spans
+                                    .entry(std::sync::Arc::as_ptr(shadow) as usize)
+                                    .or_insert((*address, *address + *len));
+                                *span = (span.0.min(*address), span.1.max(*address + *len));
+                            }
                         }
                     }
                 }
@@ -11825,8 +11954,12 @@ impl HostList {
         crate::query::close(self);
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
-        // that closes the list.
-        self.deferred().at_close.run(true);
+        // that closes the list, followed by refresh compaction for submission.
+        {
+            let mut deferred = self.deferred();
+            deferred.at_close.run(true);
+            deferred.compact_refreshes();
+        }
         // After everything else the list records.
         self.own_back();
         crate::cardzones::close(self);
@@ -12527,6 +12660,7 @@ impl HostList {
     /// in one run (6.8 MB; "moves 19 ms" with the refreshes' own reads).
     pub(crate) fn defer_copy(&self, dst: *mut u8, src: *const u8, len: usize, from: StepFrom) {
         let mut deferred = self.deferred();
+        deferred.ask_spans_ready = false;
         deferred
             .copies
             .push(Step::Copy(dst as usize, src as usize, len, from));
@@ -12701,11 +12835,73 @@ impl HostList {
         ask: Ask,
     ) {
         let mut deferred = self.deferred();
+        deferred.ask_spans_ready = false;
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.refreshed.insert(key) {
             deferred
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len, ask));
+        }
+    }
+
+    /// Queues all heap-view span refreshes and holds under a single
+    /// `deferred` lock instead of locking per copy in `State::heap_buffers`.
+    pub(crate) fn defer_heap_refreshes(&self, items: &[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)]) {
+        if items.is_empty() {
+            return;
+        }
+        let mut specials: Vec<usize> = Vec::new();
+        {
+            let mut deferred = self.deferred();
+            deferred.ask_spans_ready = false;
+            for (i, (shadow, address, len)) in items.iter().enumerate() {
+                let clamped = shadow.clamp_len(*address, *len);
+                if shadow.only_held() {
+                    if !shadow.is_simple_owned() {
+                        specials.push(i);
+                        continue;
+                    }
+                    let copy = std::sync::Arc::as_ptr(shadow) as usize;
+                    let lately = &self.held_lately[(copy >> 6) % HELD_LATELY];
+                    let first = if lately.load(Ordering::Relaxed) == copy {
+                        false
+                    } else {
+                        let first = match deferred.copies_held.entry(copy) {
+                            std::collections::hash_map::Entry::Vacant(v) => {
+                                v.insert(shadow.clone());
+                                true
+                            }
+                            std::collections::hash_map::Entry::Occupied(_) => false,
+                        };
+                        lately.store(copy, Ordering::Relaxed);
+                        first
+                    };
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        use crate::descriptor::host::drawstat;
+                        drawstat::add(if first { drawstat::COPIES_HELD } else { drawstat::COPIES_HELD_AGAIN }, 1);
+                        crate::regions::kept(*address as usize, clamped as usize);
+                    }
+                    #[cfg(not(feature = "diagnostics"))]
+                    let _ = first;
+                } else {
+                    let addr = *address as usize;
+                    let bytes = clamped as usize;
+                    let key = (std::sync::Arc::as_ptr(shadow) as usize, addr, bytes);
+                    if deferred.refreshed.insert(key) {
+                        deferred.copies.push(Step::Refresh(
+                            shadow.clone(),
+                            addr,
+                            bytes,
+                            Ask::sized(crate::askwhy::Who::HeapViews, bytes as u64),
+                        ));
+                    }
+                }
+            }
+        }
+        for i in specials {
+            let (shadow, address, len) = &items[i];
+            shadow.owned_use(self, *address, *len, Ask::sized(crate::askwhy::Who::HeapViews, *len));
         }
     }
 
@@ -12736,7 +12932,9 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
-        self.deferred()
+        let mut deferred = self.deferred();
+        deferred.ask_spans_ready = false;
+        deferred
             .copies
             .push(Step::GpuWrite(shadow.clone(), address, len));
     }
@@ -13244,6 +13442,7 @@ impl HostList {
     /// `work` may write title memory (refreshes after it copy again).
     pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {
         let mut deferred = self.deferred();
+        deferred.ask_spans_ready = false;
         deferred.copies.push(Step::Run(Box::new(work)));
         deferred.refreshed.clear();
         self.refresh_epoch.fetch_add(1, Ordering::Relaxed);

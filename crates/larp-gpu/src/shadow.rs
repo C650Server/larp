@@ -1926,6 +1926,17 @@ impl Shadow {
         self.owned
     }
 
+    /// Whether [`Shadow::owned_use`] only needs [`HostList::hold_copy`] (no
+    /// uploaded buffer object or fed heap check).
+    pub(crate) fn is_simple_owned(&self) -> bool {
+        self.owned && self.uploaded.is_none() && !self.fed
+    }
+
+    /// Clamps `len` starting at `address` to the end of this copy.
+    pub(crate) fn clamp_len(&self, address: u64, len: u64) -> u64 {
+        len.min(self.start + self.len - address)
+    }
+
     /// An ask of `list` for `asked` bytes at `address` (by `ask`) of a copy
     /// whose card buffer is the layer's ([`Shadow::only_held`]): nothing to
     /// bring up to date; the copy, and with it its buffer, lives until the

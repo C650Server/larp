@@ -1693,6 +1693,20 @@ struct Picked {
     entry: Option<u32>,
 }
 
+impl Picked {
+    fn same(&self, other: &Self) -> bool {
+        self.watch == other.watch
+            && self.entry == other.entry
+            && match (&self.copy, &other.copy) {
+                (None, None) => true,
+                (Some((sa, af, at)), Some((sb, bf, bt))) => {
+                    std::sync::Arc::ptr_eq(sa, sb) && af == bf && at == bt
+                }
+                _ => false,
+            }
+    }
+}
+
 /// The pass's slots of one host heap, with what names the ones to look at
 /// again: a release by the entry of the view it ends, a change of host
 /// copies by the memory it is told for.
@@ -3913,19 +3927,96 @@ impl State {
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
-        for (n, &index) in slots.iter().enumerate() {
-            let _before = picks.take(index);
-            // For a slot of the sweep's share: whether the title wrote it
-            // since the pass began, and the counts now. Taken before the
-            // look, which may make a copy itself.
+        #[cfg(not(feature = "diagnostics"))]
+        let named = usize::MAX;
+        #[allow(clippy::type_complexity)]
+        let look_one = |heap_ref: &crate::descriptor::Heap,
+                        host_ref: &crate::descriptor::host::HostHeap,
+                        index: u32,
+                        _is_swept: bool|
+         -> (Option<Picked>, bool, Option<(bool, u64, u64)>) {
             #[cfg(feature = "diagnostics")]
-            let swept = (n >= named)
-                .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
-            let handle = heap.handle(index);
-            let view = handle.and_then(|handle| host.mirror(index, handle, true));
+            let swept = _is_swept.then(|| {
+                (host_ref.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count())
+            });
+            #[cfg(not(feature = "diagnostics"))]
+            let swept = None;
+            let handle = heap_ref.handle(index);
+            let view = handle.and_then(|handle| host_ref.mirror(index, handle, true));
             let now = match (&view, handle) {
-                (Some(view), Some(handle)) => {
-                    // Every 64 views while the device lives (a cheap query).
+                (Some(view), Some(handle)) => crate::descriptor::host::buffer_copy_watched(view).map(|(found, watch)| {
+                    let copy = found.map(|((shadow, address, len), _)| {
+                        #[cfg(feature = "diagnostics")]
+                        if host_ref.shows(index, &shadow.buffer) == Some(false) {
+                            HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
+                        }
+                        (shadow.shared(), address, address + len)
+                    });
+                    Picked { copy, watch, entry: crate::descriptor::entry_at(handle) }
+                }),
+                _ => None,
+            };
+            (now, view.is_some(), swept)
+        };
+        let looked: Vec<(Option<Picked>, bool, Option<(bool, u64, u64)>)> = if slots.len() >= 128 {
+            const CHUNK: usize = 256;
+            let parts = slots.len().div_ceil(CHUNK);
+            #[allow(clippy::type_complexity)]
+            let results: std::sync::Arc<
+                Vec<std::sync::Mutex<Vec<(Option<Picked>, bool, Option<(bool, u64, u64)>)>>>,
+            > = std::sync::Arc::new((0..parts).map(|_| std::sync::Mutex::new(Vec::new())).collect());
+            let heap_addr = std::ptr::from_ref(heap) as usize;
+            let host_addr = std::ptr::from_ref(host) as usize;
+            let slots_addr = slots.as_ptr() as usize;
+            let jobs: Vec<Box<dyn FnOnce() + Send>> = (0..parts)
+                .map(|part| {
+                    let start = part * CHUNK;
+                    let len = (slots.len() - start).min(CHUNK);
+                    let results = results.clone();
+                    Box::new(move || {
+                        // SAFETY: `heap`, `host`, and `slots` remain valid and shared-readable
+                        // until `wide_run` joins every job below; slot mirroring uses striped
+                        // synchronization inside `HostHeap`.
+                        let (heap_ref, host_ref, slice) = unsafe {
+                            (
+                                &*(heap_addr as *const crate::descriptor::Heap),
+                                &*(host_addr as *const crate::descriptor::host::HostHeap),
+                                std::slice::from_raw_parts((slots_addr as *const u32).add(start), len),
+                            )
+                        };
+                        let out: Vec<_> = slice
+                            .iter()
+                            .enumerate()
+                            .map(|(k, &index)| look_one(heap_ref, host_ref, index, start + k >= named))
+                            .collect();
+                        *results[part].lock().unwrap_or_else(|e| e.into_inner()) = out;
+                    }) as Box<dyn FnOnce() + Send>
+                })
+                .collect();
+            crate::shadow::wide_run(jobs);
+            if alive && let Some(why) = crate::descriptor::host::device_removed() {
+                alive = false;
+                GONE.store(true, Ordering::Relaxed);
+                let last: Vec<String> = slots
+                    .iter()
+                    .take(64)
+                    .filter_map(|&i| crate::descriptor::view(heap.handle(i)?).map(|v| format!("{i}: {v:?}")))
+                    .map(|s| s.chars().take(200).collect())
+                    .collect();
+                tracing::error!(why, "host device: removed while buffer views of the heap were made; perhaps one of: {last:#?}");
+                crate::host::log_removal_context();
+            }
+            let _ = alive;
+            let mut merged = Vec::with_capacity(slots.len());
+            for cell in results.iter() {
+                merged.append(&mut *cell.lock().unwrap_or_else(|e| e.into_inner()));
+            }
+            merged
+        } else {
+            slots
+                .iter()
+                .enumerate()
+                .map(|(n, &index)| {
                     if alive
                         && n % 64 == 63
                         && let Some(why) = crate::descriptor::host::device_removed()
@@ -3940,103 +4031,99 @@ impl State {
                         tracing::error!(why, slot = index, "host device: removed while buffer views of the heap were made; one of: {last:#?}");
                         crate::host::log_removal_context();
                     }
-                    // The copy the slot shows (`buffer_copy`), not the one
-                    // the view's range alone would find.
-                    crate::descriptor::host::buffer_copy_watched(view).map(|(found, watch)| {
-                        let copy = found.map(|((shadow, address, len), _)| {
-                            #[cfg(feature = "diagnostics")]
-                            if host.shows(index, &shadow.buffer) == Some(false) {
-                                HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
-                            }
-                            (shadow.shared(), address, address + len)
-                        });
-                        Picked { copy, watch, entry: crate::descriptor::entry_at(handle) }
-                    })
-                }
-                _ => None,
-            };
-            #[cfg(feature = "diagnostics")]
-            if let Some((written, seq_then, ended_then)) = swept
-                && let before = &_before
-                && let Some(what) = Picks::unheard(before.as_ref(), view.is_some(), now.as_ref())
-                && !written
-            {
-                // Named since the pass began, for the next pass: by a
-                // change of the copies of its memory, or by a release that
-                // ended its view. (A log that lost some counts as naming.)
-                let watches = [before.as_ref().map(|p| p.watch), now.as_ref().map(|p| p.watch)];
-                let changed = crate::descriptor::stage::changes_in(seq, seq_then).is_none_or(|told| {
-                    let told = joined(told);
-                    watches.iter().flatten().any(|watch| meets(&told, *watch))
-                });
-                let released = crate::descriptor::ended_in(ended, ended_then).is_none_or(|gone| {
-                    before.as_ref().and_then(|p| p.entry).is_some_and(|entry| gone.contains(&entry))
-                });
-                if !changed && !released {
-                    HEAP_SWEEP_FOUND[what].fetch_add(1, Ordering::Relaxed);
-                    static SAID: AtomicU64 = AtomicU64::new(0);
-                    if SAID.fetch_add(1, Ordering::Relaxed) < 32 {
-                        const WHAT: [&str; 5] = [
-                            "its view had ended",
-                            "its memory has no copy any more",
-                            "its memory has a copy where it had none",
-                            "its memory has another copy",
-                            "its view reads another range of the same copy",
-                        ];
-                        let text: String =
-                            view.as_ref().map(|v| format!("{v:?}")).unwrap_or_default().chars().take(200).collect();
-                        tracing::warn!(
-                            slot = index,
-                            found = WHAT[what],
-                            watched = ?before.as_ref().map(|p| format!("{:#x}..{:#x}", p.watch.0, p.watch.1)),
-                            entry = ?before.as_ref().and_then(|p| p.entry),
-                            view = %text,
-                            "buffer views picked by index: the sweep found a slot changed that no event had named (the \
-                             first 32 are said)"
-                        );
+                    look_one(heap, host, index, n >= named)
+                })
+                .collect()
+        };
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = (named, look_one);
+        for (&index, (now, _has_view, _swept)) in slots.iter().zip(looked) {
+            let unchanged = matches!(
+                (picks.slots.get(&index), &now),
+                (Some(before), Some(now_ref)) if before.same(now_ref)
+            ) || (picks.slots.get(&index).is_none() && now.is_none());
+            if !unchanged {
+                let _before = picks.take(index);
+                #[cfg(feature = "diagnostics")]
+                if let Some((written, seq_then, ended_then)) = _swept
+                    && let before = &_before
+                    && let Some(what) = Picks::unheard(before.as_ref(), _has_view, now.as_ref())
+                    && !written
+                {
+                    let watches = [before.as_ref().map(|p| p.watch), now.as_ref().map(|p| p.watch)];
+                    let changed = crate::descriptor::stage::changes_in(seq, seq_then).is_none_or(|told| {
+                        let told = joined(told);
+                        watches.iter().flatten().any(|watch| meets(&told, *watch))
+                    });
+                    let released = crate::descriptor::ended_in(ended, ended_then).is_none_or(|gone| {
+                        before.as_ref().and_then(|p| p.entry).is_some_and(|entry| gone.contains(&entry))
+                    });
+                    if !changed && !released {
+                        HEAP_SWEEP_FOUND[what].fetch_add(1, Ordering::Relaxed);
+                        static SAID: AtomicU64 = AtomicU64::new(0);
+                        if SAID.fetch_add(1, Ordering::Relaxed) < 32 {
+                            const WHAT: [&str; 5] = [
+                                "its view had ended",
+                                "its memory has no copy any more",
+                                "its memory has a copy where it had none",
+                                "its memory has another copy",
+                                "its view reads another range of the same copy",
+                            ];
+                            let text: String = heap
+                                .handle(index)
+                                .and_then(crate::descriptor::view)
+                                .map(|v| format!("{v:?}"))
+                                .unwrap_or_default()
+                                .chars()
+                                .take(200)
+                                .collect();
+                            tracing::warn!(
+                                slot = index,
+                                found = WHAT[what],
+                                watched = ?before.as_ref().map(|p| format!("{:#x}..{:#x}", p.watch.0, p.watch.1)),
+                                entry = ?before.as_ref().and_then(|p| p.entry),
+                                view = %text,
+                                "buffer views picked by index: the sweep found a slot changed that no event had named \
+                                 (the first 32 are said)"
+                            );
+                        }
                     }
                 }
-            }
-            if let Some(now) = now {
-                picks.put(index, now);
+                if let Some(now) = now {
+                    picks.put(index, now);
+                }
             }
         }
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
-        let spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = picks
-            .spans
-            .values()
-            .filter_map(|span| Some((span.shadow.clone(), *span.from.keys().next()?, *span.to.keys().next_back()?)))
-            .collect();
-        drop(kept);
-        // Memory that is not write-watched is copied whole by every refresh.
-        // It was once refreshed only every 120 frames (unmapped pages read
-        // one by one cost 14 GB a frame in one run, before they were
-        // remembered): streamed geometry then drew from stale buffers, and
-        // the garbage ended runs (the card stopped answering 14-90 frames
-        // into the opening cutscene; with every frame it ran on). The pass
-        // costs some 30 ms a frame this way.
+        let span_count = picks.spans.len();
         static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, u64>>> = std::sync::Mutex::new(None);
-        let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
-        let whole = whole.get_or_insert_with(Default::default);
-        for (shadow, from, to) in &spans {
-            if shadow.unwatched() {
-                // By the copy's number: a copy made where one let go was
-                // (`shadow::let_go_idle`) has never been refreshed.
-                let key = shadow.id() as usize;
-                // At most one whole refresh of it a frame.
-                const EVERY: u64 = 1;
-                match whole.get(&key) {
-                    Some(&last) if frame < last + EVERY => continue,
-                    _ => {
-                        whole.insert(key, frame);
+        let spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = {
+            let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
+            let whole = whole.get_or_insert_with(Default::default);
+            let mut out = Vec::with_capacity(span_count);
+            for span in picks.spans.values() {
+                let (Some(&from), Some(&to)) = (span.from.keys().next(), span.to.keys().next_back()) else {
+                    continue;
+                };
+                if span.shadow.unwatched() {
+                    let key = span.shadow.id() as usize;
+                    const EVERY: u64 = 1;
+                    match whole.get(&key) {
+                        Some(&last) if frame < last + EVERY => continue,
+                        _ => {
+                            whole.insert(key, frame);
+                        }
                     }
                 }
+                out.push((span.shadow.clone(), from, to - from));
             }
-            shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
-        }
+            out
+        };
+        drop(kept);
+        list.defer_heap_refreshes(&spans);
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
-        HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        HEAP_PASS_VIEWS[1].fetch_add(span_count as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         static LOGGED: AtomicU64 = AtomicU64::new(0);
@@ -4047,8 +4134,8 @@ impl State {
             tracing::debug!(
                 slots = slots.len(),
                 views,
-                copies = spans.len(),
-                mb = spans.iter().map(|s| s.2 - s.1).sum::<u64>() >> 20,
+                copies = span_count,
+                mb = spans.iter().map(|s| s.2).sum::<u64>() >> 20,
                 ms = started.elapsed().as_millis(),
                 "buffer views picked by index: those of the heap made ready"
             );
