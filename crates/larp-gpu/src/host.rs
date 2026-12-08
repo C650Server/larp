@@ -1126,13 +1126,34 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
 /// `E_OUTOFMEMORY` with commit still showing 1,682 MB free but only
 /// 147 MB of RAM resident — commit charge is not the resource that ran
 /// out.
+fn total_physical_ram() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
+    ok.then_some(m.ullTotalPhys)
+}
+
+fn default_host_ram_floor_mb() -> u64 {
+    if total_physical_ram().is_some_and(|b| b <= 16 << 30) { 1536 } else { 768 }
+}
+
 fn host_ram_floor_mb() -> u64 {
     static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *FLOOR.get_or_init(|| host_ram_floor_from(std::env::var("LARP_HOST_RAM_FLOOR_MB").ok().as_deref()))
+    *FLOOR.get_or_init(|| {
+        std::env::var("LARP_HOST_RAM_FLOOR_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or_else(default_host_ram_floor_mb)
+            .min(1 << 26)
+    })
 }
 
 /// `LARP_HOST_RAM_FLOOR_MB`'s value: the megabyte count it parses to
 /// (default 768, junk reads as the default).
+#[cfg_attr(not(test), allow(dead_code))]
 fn host_ram_floor_from(value: Option<&str>) -> u64 {
     value
         .and_then(|v| v.trim().parse::<u64>().ok())

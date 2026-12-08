@@ -249,8 +249,13 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             len += n;
         }
         h.free.insert(at, len);
+        let keep_spare = if kind == Kind::Card as usize {
+            crate::cardmem::may_place(HEAP)
+        } else {
+            crate::host::host_ram_ok()
+        };
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
+        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && (!keep_spare || other_empty()) {
             pool.heaps[heap].take()
         } else {
             None
