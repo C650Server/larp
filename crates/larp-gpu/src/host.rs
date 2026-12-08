@@ -7659,7 +7659,7 @@ fn late_line(frames: f64) {
              the view's room; root views of memory the GPU owns not on 256 bytes, copied {:.1}; of the tables' \
              views not on 256 bytes of their host buffer, {:.1} at a title address on 256 bytes, {:.1} inside a \
              piece: {:.1} filled on the CPU from its system copy (no copy), and copied on the card {:.1} of a \
-             piece a program was declared to write, {:.1} with no scratch memory (a copy on the card is three \
+             piece a program was declared to write, {:.1} with no scratch memory (a copy on the card is two \
              legacy barrier calls and ends an open render pass)",
             c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11],
         );
