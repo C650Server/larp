@@ -198,6 +198,7 @@ struct Card {
     sent: Mutex<Vec<(usize, usize, u64)>>,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
+    reserved: bool,
 }
 
 /// Small title buffers' copies (under [`CARD_LEAST`]), alive
@@ -256,6 +257,40 @@ const CARD_MOST: u64 = 1024 << 20;
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+static RESERVED: Mutex<u64> = Mutex::new(0);
+
+fn admission_with(cap: u64, size: u64, len: u64, used: u64, reserved: u64) -> Option<bool> {
+    const KEEP: u64 = 64 << 20;
+    if size > cap.saturating_sub(used) { return None; }
+    let ordinary = used - reserved;
+    if ordinary == 0 || size <= cap.saturating_sub(KEEP).saturating_sub(ordinary) {
+        return Some(false);
+    }
+    (len >= 16 << 20 && size <= KEEP - reserved).then_some(true)
+}
+
+#[cfg(test)]
+fn admission(size: u64, len: u64, used: u64, reserved: u64) -> Option<bool> {
+    admission_with(CARD_MOST, size, len, used, reserved)
+}
+
+fn release_card(size: u64, reserved: bool) {
+    let mut kept = RESERVED.lock().unwrap_or_else(|err| err.into_inner());
+    CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+    if reserved { *kept -= size; }
+}
+
+#[test]
+fn late_large_buffer_stays_within_total_quota() {
+    const MIB: u64 = 1 << 20;
+    let full = CARD_MOST - 64 * MIB;
+    assert_eq!(admission(MIB, MIB, full, 0), None);
+    assert_eq!(admission(16*MIB, 16*MIB-1, full, 0), None);
+    assert_eq!(admission(16*MIB, 16*MIB, full, 0), Some(true));
+    assert_eq!(admission(16*MIB, 16*MIB, CARD_MOST, 64*MIB), None);
+    assert_eq!(admission(CARD_MOST, CARD_MOST, 0, 0), Some(false));
+}
+
 /// The copies in the card's memory.
 static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 
@@ -292,9 +327,8 @@ fn card_most() -> u64 {
     if crate::cardmem::share_pool() { 512 << 20 } else { CARD_MOST }
 }
 
-fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, card_most());
-    if size < least || size >= 1 << 30 {
+fn card_for(size: u64, len: u64) -> Option<(ID3D12Resource, bool)> {
+    if len < CARD_LEAST || size >= 1 << 30 {
         return None;
     }
     let host = host()?;
@@ -312,15 +346,18 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     if !crate::cardmem::may_place(size) {
         return None;
     }
-    if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
-        return None;
-    }
+    let reserved = {
+        let mut kept = RESERVED.lock().unwrap_or_else(|err| err.into_inner());
+        let reserved = admission_with(card_most(), size, len, CARD_BYTES[0].load(Ordering::Relaxed), *kept)?;
+        CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
+        if reserved { *kept += size; }
+        reserved
+    };
     let buffer = host.uav_buffer(crate::hostmem::Pool::Copies, size);
     if buffer.is_none() {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        release_card(size, reserved);
     }
-    buffer
+    buffer.map(|buffer| (buffer, reserved))
 }
 
 /// The most bytes of windows outside buffers whose copies are buffers in
@@ -1514,7 +1551,7 @@ impl Drop for Shadow {
             SMALL[0].fetch_sub(1, Ordering::Relaxed);
         }
         if let Some(card) = &mut self.card {
-            CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
+            release_card(card.size, card.reserved);
             if card.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
             }
@@ -4696,8 +4733,8 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     let size = len.next_multiple_of(1 << 16);
     let (buffer, data) = host()?.shared_buffer(crate::hostmem::Pool::Copies, size)?;
     crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
-    let (buffer, card) = match card_for(size) {
-        Some(on_card) => {
+    let (buffer, card) = match card_for(size, len) {
+        Some((on_card, reserved)) => {
             crate::host::name(&on_card, || format!("title buffer {start:#x}+{len:#x} on the card"));
             tracing::debug!(start = format_args!("{start:#x}"), len, "host copy: a buffer's is in the card's memory");
             let card = Card {
@@ -4706,6 +4743,7 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 size,
+                reserved,
             };
             (on_card, Some(card))
         }
