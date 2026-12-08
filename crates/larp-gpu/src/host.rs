@@ -11318,7 +11318,9 @@ impl Host {
             lists.push(Some(check));
         }
         if late {
+            let wait = std::time::Instant::now();
             drain_present_wait();
+            settled += wait.elapsed();
         }
         self.sends_signal(&mut submitted, late);
         let prepared = std::time::Instant::now();
