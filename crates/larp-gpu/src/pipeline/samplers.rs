@@ -17,9 +17,13 @@
 //! the table's order, and kept ([`prime`]). The places are part of a blob's
 //! name ([`places`]): blobs written before this are not read.
 //!
-//! So is a [`GENERATION`]: blobs with static samplers written by larp 1.2.2
-//! and 1.2.3, before it, are not read either, and their pipelines are
-//! compiled again from the primed order. Only larp's own blob names change:
+//! So is a [`GENERATION`]: blobs with static samplers written before it
+//! (larp 1.2.2 to 1.2.6-rc.1, whose names had none) are not read either, and
+//! their pipelines are compiled again from the primed order. The order and
+//! the places are those of the releases before; what changes is only that
+//! blobs already on disk are passed over once, since some read after an
+//! upgrade sampled wrongly while the ones written afresh by the same order
+//! did not. Only larp's own blob names change:
 //! the serialized root signatures stay byte for byte the same, so the
 //! driver's own shader cache still serves what it holds, and pipelines
 //! without static samplers, AMD, Intel and Wine are as before.
@@ -290,13 +294,14 @@ mod tests {
         assert_eq!(distinct.len(), TITLE.len());
     }
 
-    /// A blob written by larp 1.2.2 or 1.2.3 was named by `"sampler places"`
-    /// and the places alone. With the [`GENERATION`] after the tag, the same
-    /// root signature names another blob, so those are never read; a blob
-    /// with no static samplers keeps its name. (The old bytes cannot come
-    /// back either: under one root signature the sampler count is the same,
-    /// so the new bytes are 4 longer for every stage with samplers than old
-    /// ones without a run's number, and those with one were never read.)
+    /// A blob written by larp 1.2.2 to 1.2.6-rc.1 was named by
+    /// `"sampler places"` and the places alone. With the [`GENERATION`] after
+    /// the tag, the same root signature names another blob, so those are
+    /// never read; a blob with no static samplers keeps its name. (The old
+    /// bytes cannot come back either: under one root signature the sampler
+    /// count is the same, so the new bytes are 4 longer for every stage with
+    /// samplers than old ones without a run's number, and those with one were
+    /// never read.)
     #[test]
     fn generation_passes_over_earlier_blobs() {
         let root = b"a serialized root signature".as_slice();
@@ -317,7 +322,7 @@ mod tests {
 
     /// [`places`] without a device, on the list [`prime`] makes: every
     /// listed sampler gets its index after the [`GENERATION`], so its blob
-    /// is named apart from 1.2.2 and 1.2.3; one not listed is made once,
+    /// is named apart from 1.2.2 to 1.2.6-rc.1; one not listed is made once,
     /// appended, and named with this run's number; no samplers, no bytes.
     #[test]
     fn places_lookup_encodes_title_and_unlisted_with_generation() {
