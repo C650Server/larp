@@ -1190,7 +1190,11 @@ fn take_next() -> Option<Arena> {
 /// asked for the next ([`make_ahead`]), none if one is waiting already. Called under `QUEUE`:
 /// asking takes no lock.
 fn make_next() {
-    if crate::perf_flags::upload_ahead() && NEXT.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+    // (Not while one waits for an upload heap: the heap's job asks for it again.)
+    if crate::perf_flags::upload_ahead()
+        && !ARENA_WAITING.load(Relaxed)
+        && NEXT.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+    {
         crate::ahead::want(crate::ahead::Job::Arena);
     }
 }

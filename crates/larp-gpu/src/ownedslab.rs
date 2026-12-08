@@ -223,12 +223,16 @@ impl<H: Clone> Slabs<H> {
         }
         if ahead {
             let Some((heap, book)) = self.next.take() else {
-                match kind {
-                    CopyKind::Owned => self.missed_owned = true,
-                    CopyKind::Uploaded => self.missed_uploaded = true,
-                }
+                // A miss is noted (and asks) only where a heap may be made: one noted past the
+                // bound would later exempt a heap of the other kind from its gate.
                 if self.may_grow() {
+                    match kind {
+                        CopyKind::Owned => self.missed_owned = true,
+                        CopyKind::Uploaded => self.missed_uploaded = true,
+                    }
                     out.ask = if kind == CopyKind::Owned { Ask::Now } else { Ask::Plain };
+                } else {
+                    (self.missed_owned, self.missed_uploaded) = (false, false);
                 }
                 return out;
             };
@@ -314,19 +318,31 @@ enum Reason {
     Early,
 }
 
-impl Reason {
-    fn of<H>(s: &Slabs<H>) -> Reason {
-        if s.missed_owned {
-            Reason::OwnedMiss
-        } else if s.missed_uploaded {
-            Reason::UploadedMiss
-        } else if s.now.is_none() {
-            Reason::Prewarm
-        } else {
-            Reason::Early
+impl<H: Clone> Slabs<H> {
+    /// Why a heap is to be made ahead now, if one is: none while one is
+    /// ahead; none past the bound of the heaps kept (the miss flags then
+    /// cleared: no miss is left to exempt a heap later); none for an ask
+    /// already answered (a heap installed and taken up since, the heap placed
+    /// in not yet three quarters used).
+    fn wanted(&mut self) -> Option<Reason> {
+        if self.next.is_some() {
+            return None;
+        }
+        if !self.may_grow() {
+            (self.missed_owned, self.missed_uploaded) = (false, false);
+            return None;
+        }
+        match &self.now {
+            _ if self.missed_owned => Some(Reason::OwnedMiss),
+            _ if self.missed_uploaded => Some(Reason::UploadedMiss),
+            None => Some(Reason::Prewarm),
+            Some(n) if n.next * 4 > HEAP * 3 => Some(Reason::Early),
+            Some(_) => None,
         }
     }
+}
 
+impl Reason {
     fn counter(self) -> usize {
         use crate::ahead::counter::*;
         match self {
@@ -345,42 +361,35 @@ static REFUSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 /// `crate::ahead`'s job: the next heap for copies, made ahead and installed
 /// as `next`, if one is still wanted and may be made.
 ///
-/// After a buffer object's copy missed, a heap is held against the card's
-/// budget while it is made (`crate::cardmem::reserve`), and waits while the
-/// budget refuses; at the start and early, a refusal lets the ask go (the
-/// next miss asks again). After an owned copy's miss, only the bound of the
-/// heaps kept applies, as before.
+/// After a buffer object's copy missed, early, and at the start, a heap is
+/// held against the card's budget while it is made
+/// (`crate::cardmem::reserve`); a refusal waits but at the start, where the
+/// ask is let go. After an owned copy's miss, only the bound of the heaps
+/// kept applies, as before.
 pub(crate) fn make_ahead() -> crate::ahead::Step {
     use crate::ahead::Step;
     use crate::cardmem::Reserve;
-    let reason = {
-        let mut s = slabs();
-        if s.next.is_some() {
-            return Step::Done;
-        }
-        if !s.may_grow() {
-            // No heap now: no miss is left to make an unbudgeted one later.
-            (s.missed_owned, s.missed_uploaded) = (false, false);
-            return Step::Done;
-        }
-        Reason::of(&s)
-    };
+    let Some(reason) = slabs().wanted() else { return Step::Done };
     let reservation = if reason == Reason::OwnedMiss {
         None
     } else {
-        // Waits (the ask kept) for a miss; let go at the start and early.
-        let wait = if reason == Reason::UploadedMiss { Step::Later } else { Step::Done };
+        // A refusal waits (the ask kept) after a miss and early on (`wanted` says early only
+        // while the heap placed in is past three quarters, so the retries end with an install, a
+        // miss or the bound); at the start it is let go. Without figures nothing is waited for:
+        // the copies are committed as before, and the next miss asks again.
+        let wait = if reason == Reason::Prewarm { Step::Done } else { Step::Later };
         match crate::cardmem::reserve(HEAP) {
             Reserve::Granted(r) => Some(r),
             Reserve::NoFigures => {
                 crate::ahead::count(crate::ahead::counter::COPY_NO_FIGURES);
-                return wait;
+                return Step::Done;
             }
             Reserve::Refused => {
-                if !REFUSING.swap(true, Relaxed) {
-                    crate::ahead::count(crate::ahead::counter::COPY_REFUSED);
-                }
-                crate::ahead::count(crate::ahead::counter::COPY_REFUSED_RETRIES);
+                crate::ahead::count(if REFUSING.swap(true, Relaxed) {
+                    crate::ahead::counter::COPY_REFUSED_RETRIES
+                } else {
+                    crate::ahead::counter::COPY_REFUSED
+                });
                 return wait;
             }
         }
@@ -443,15 +452,15 @@ fn make() -> Option<ID3D12Heap> {
         return None;
     };
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
-    // `LARP_COPIES_PLACED`: the priority a committed copy has.
-    if crate::perf_flags::copies_placed() {
+    // `LARP_COPIES_PLACED` (with its thread): the priority a committed copy has.
+    if crate::perf_flags::copies_placed() && crate::ahead::running() {
         crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Elevated);
     }
     crate::host::name(&heap, || "host copies of title memory".to_owned());
     tracing::debug!(
         live_mb = COUNTS.live.load(Relaxed) >> 20,
         kept_mb = (COUNTS.kept.load(Relaxed) + HEAP) >> 20,
-        "host copies: a heap made for copies of memory the GPU owns"
+        "host copies: a heap made for copies of title memory"
     );
     Some(heap)
 }
@@ -579,19 +588,49 @@ mod tests {
         c.kept.store(0, Relaxed);
     }
 
-    /// Which reason a heap is made for.
+    /// Which reason a heap is made for, if one is.
     #[test]
     fn the_reason_of_a_heap() {
         let mut slabs = Slabs::<u32> { counts: counts(), ..Slabs::EMPTY };
-        assert_eq!(Reason::of(&slabs), Reason::Prewarm);
+        assert_eq!(slabs.wanted(), Some(Reason::Prewarm));
         slabs.missed_uploaded = true;
-        assert_eq!(Reason::of(&slabs), Reason::UploadedMiss);
+        assert_eq!(slabs.wanted(), Some(Reason::UploadedMiss));
         slabs.missed_owned = true;
-        assert_eq!(Reason::of(&slabs), Reason::OwnedMiss);
+        assert_eq!(slabs.wanted(), Some(Reason::OwnedMiss));
         (slabs.missed_owned, slabs.missed_uploaded) = (false, false);
+        // One ahead: none.
         install(&mut slabs, 1);
-        let _ = slabs.place(1, CopyKind::Owned, || unreachable!(), true);
-        assert_eq!(Reason::of(&slabs), Reason::Early);
+        assert_eq!(slabs.wanted(), None);
+        // Taken up: an ask queued meanwhile finds the heap barely used, and makes none.
+        let mut alive = vec![slabs.place(ALIGN, CopyKind::Owned, || unreachable!(), true).placed.unwrap().2];
+        assert_eq!(slabs.wanted(), None);
+        // Three quarters on: early.
+        while slabs.now.as_ref().is_some_and(|n| n.next * 4 <= HEAP * 3) {
+            alive.push(slabs.place(LARGEST, CopyKind::Owned, || unreachable!(), true).placed.unwrap().2);
+        }
+        assert_eq!(slabs.wanted(), Some(Reason::Early));
+    }
+
+    /// A miss past the bound of the heaps kept notes nothing: a later miss of the other kind gets
+    /// its own reason (and gate), not the first one's.
+    #[test]
+    fn a_miss_past_the_bound_leaves_no_stale_reason() {
+        let c = counts();
+        let mut slabs = Slabs::<u32> { counts: c, ..Slabs::EMPTY };
+        c.kept.store(4 * HEAP + SLACK, Relaxed);
+        let owned = slabs.place(1, CopyKind::Owned, || unreachable!(), true);
+        assert_eq!(owned.ask, Ask::No);
+        assert!(!slabs.missed_owned);
+        c.kept.store(0, Relaxed);
+        let uploaded = slabs.place(1, CopyKind::Uploaded, || unreachable!(), true);
+        assert_eq!(uploaded.ask, Ask::Plain);
+        assert_eq!(slabs.wanted(), Some(Reason::UploadedMiss));
+        // And the worker, finding the bound reached, clears the misses noted.
+        slabs.missed_owned = true;
+        c.kept.store(4 * HEAP + SLACK, Relaxed);
+        assert_eq!(slabs.wanted(), None);
+        assert!(!slabs.missed_owned && !slabs.missed_uploaded);
+        c.kept.store(0, Relaxed);
     }
 
     /// The heap let go for a new one comes back to the caller (to be
@@ -629,8 +668,10 @@ mod tests {
     /// later (never for `None`), and checks after each that the heaps kept
     /// stay within twice the most copies alive so far, the slack and the
     /// heap being filled. Returns the copies placed, those left to commit,
-    /// and the bytes of copies alive and of heaps kept at the end.
-    fn churn(life: impl Fn(u32) -> Option<u32>) -> (u32, u32, u64, u64) {
+    /// and the bytes of copies alive and of heaps kept at the end. With
+    /// `ahead`, no heap is made by a placement; an ask is answered at once,
+    /// as the thread of memory made ahead would, where `wanted` says so.
+    fn churn(life: impl Fn(u32) -> Option<u32>, ahead: bool) -> (u32, u32, u64, u64) {
         let c = counts();
         let mut slabs = Slabs::<u32> { counts: c, ..Slabs::EMPTY };
         let mut alive: std::collections::BTreeMap<u32, Vec<Placed>> = Default::default();
@@ -638,7 +679,11 @@ mod tests {
         let (mut placed, mut committed, mut most) = (0, 0, 0);
         for n in 0..200_000u32 {
             alive.remove(&n);
-            match slabs.place(ALIGN, CopyKind::Owned, || Some(n), false).placed {
+            let p = slabs.place(ALIGN, CopyKind::Owned, || Some(n), ahead);
+            if p.ask != Ask::No && slabs.wanted().is_some() {
+                install(&mut slabs, n);
+            }
+            match p.placed {
                 Some((_, _, p)) => {
                     placed += 1;
                     match life(n) {
@@ -667,28 +712,37 @@ mod tests {
     /// placed.
     #[test]
     fn short_lived_copies_are_all_placed() {
-        let (placed, committed, _, kept) = churn(|n| Some(200 + n % 300));
+        let (placed, committed, _, kept) = churn(|n| Some(200 + n % 300), false);
         assert_eq!((placed, committed), (200_000, 0));
         // The copies of about two heaps alive at the end.
         assert!(kept <= 3 * HEAP, "kept {kept}");
+        // Ahead: only the first copy (no heap yet) is committed; the heap ahead
+        // is counted too, so up to one more is kept.
+        let (placed, committed, _, kept) = churn(|n| Some(200 + n % 300), true);
+        assert_eq!((placed, committed), (199_999, 1));
+        assert!(kept <= 4 * HEAP, "kept {kept}");
     }
 
     /// Lifetimes from one copy to about 100,000, spread: the heaps kept stay
     /// within the bound, and every copy is placed or committed.
     #[test]
     fn staggered_lifetimes_stay_within_the_bound() {
-        let (placed, committed, _, _) = churn(|n| Some(n.wrapping_mul(2_654_435_761) % 100_000));
-        assert_eq!(placed + committed, 200_000);
+        for ahead in [false, true] {
+            let (placed, committed, _, _) = churn(|n| Some(n.wrapping_mul(2_654_435_761) % 100_000), ahead);
+            assert_eq!(placed + committed, 200_000);
+        }
     }
 
     /// One copy in seven kept for good pins every heap: past the bound the
     /// rest are committed on their own, and the heaps kept stay within it.
     #[test]
     fn copies_kept_for_good_fall_back_to_their_own_buffers() {
-        let (placed, committed, _, _) = churn(|n| (n % 7 != 0).then_some(300));
-        assert!(
-            placed > 0 && committed > 0,
-            "placed {placed} committed {committed}"
-        );
+        for ahead in [false, true] {
+            let (placed, committed, _, _) = churn(|n| (n % 7 != 0).then_some(300), ahead);
+            assert!(
+                placed > 0 && committed > 0,
+                "placed {placed} committed {committed} ahead {ahead}"
+            );
+        }
     }
 }

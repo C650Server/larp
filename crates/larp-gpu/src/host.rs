@@ -2548,8 +2548,7 @@ pub(crate) fn host() -> Option<&'static Host> {
     // The thread of memory made ahead starts once the host is published, so
     // its first jobs find it (and the card's budget) there.
     if host.is_some() {
-        static STARTED: std::sync::Once = std::sync::Once::new();
-        STARTED.call_once(crate::ahead::start);
+        crate::ahead::start_once();
     }
     host
 }
@@ -18144,7 +18143,11 @@ impl Host {
         match made {
             Ok(()) => buffer,
             Err(e) => {
-                tracing::warn!(error = %e, from, size, "host buffers: no unordered-access buffer placed in its heap");
+                // Said once: buffer objects' copies (`LARP_COPIES_PLACED`) reach this per copy.
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!(error = %e, from, size, "host buffers: no unordered-access buffer placed in its heap (said once)")
+                });
                 None
             }
         }

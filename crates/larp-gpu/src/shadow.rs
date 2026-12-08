@@ -2048,8 +2048,9 @@ impl Shadow {
                 buffer
             }
             None => {
+                let buffer = host()?.owned_title_buffer(size, None)?;
                 crate::ahead::count(crate::ahead::counter::OWNED_COMMITTED);
-                host()?.owned_title_buffer(size, None)?
+                buffer
             }
         };
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
@@ -2219,7 +2220,7 @@ impl Shadow {
     /// same description and state (`Host::uav_buffer_from`); else, or where
     /// there is no room, it is committed, as before.
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
-        use crate::ahead::counter::{BO_COMMITTED, BO_LARGE, BO_NO_HEAP, BO_PLACED};
+        use crate::ahead::counter::{BO_COMMITTED, BO_FALLBACK, BO_LARGE, BO_PLACED};
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
         let host = host()?;
@@ -2239,13 +2240,16 @@ impl Shadow {
                 buffer
             }
             None => {
+                let buffer = host.uav_buffer(crate::hostmem::Pool::Copies, size)?;
                 crate::ahead::count(BO_COMMITTED);
                 if size > 1 << 20 {
                     crate::ahead::count(BO_LARGE);
                 } else if crate::perf_flags::copies_placed() {
-                    crate::ahead::count(BO_NO_HEAP);
+                    // A copy that could have been placed: no room ahead, no thread, or a placement
+                    // the host refused.
+                    crate::ahead::count(BO_FALLBACK);
                 }
-                host.uav_buffer(crate::hostmem::Pool::Copies, size)?
+                buffer
             }
         };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));

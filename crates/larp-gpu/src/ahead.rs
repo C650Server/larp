@@ -113,8 +113,18 @@ pub(crate) fn want_now(job: Job) -> bool {
     true
 }
 
-/// Called once, after the host is made and published (`crate::host::host`).
-pub(crate) fn start() {
+/// [`start`], once: called by `crate::host::host` on every call after the host is published (an
+/// atomic swap after the first). A panic in it is caught: no poisoned `Once` for every later
+/// `host()`; without the thread, `running()` is false and the callers do as before.
+pub(crate) fn start_once() {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if !STARTED.load(Acquire) && !STARTED.swap(true, AcqRel) {
+        let _ = catch_unwind(start);
+    }
+}
+
+/// Starts the thread (once, [`start_once`]).
+fn start() {
     // Each switch says itself here, outside any lock.
     let _ = (
         crate::perf_flags::upload_singleflight(),
@@ -193,6 +203,7 @@ fn rearm(i: usize) {
 fn run() {
     let mut later_until = [None::<Instant>; N];
     let mut failed_until = [None::<Instant>; N];
+    let mut failures = [0u32; N];
     loop {
         let now = Instant::now();
         let asked: [u64; N] = std::array::from_fn(|i| PENDING[i].load(Acquire));
@@ -216,19 +227,33 @@ fn run() {
         });
         note(i, asked_at, step);
         match step {
-            Step::Done => (later_until[i], failed_until[i]) = (None, None),
-            Step::More => rearm(i),
+            Step::Done => {
+                (later_until[i], failed_until[i]) = (None, None);
+                failures[i] = 0;
+            }
+            Step::More => {
+                later_until[i] = None;
+                failures[i] = 0;
+                rearm(i);
+            }
             Step::Later => {
                 later_until[i] = Some(Instant::now() + LATER);
                 rearm(i);
             }
             Step::Failed => {
                 failed_until[i] = Some(Instant::now() + BACK_OFF);
-                rearm(i);
+                // Tried again after the back-off, a few times; then only a new ask tries again.
+                failures[i] += 1;
+                if failures[i] < RETRIES {
+                    rearm(i);
+                }
             }
         }
     }
 }
+
+/// How many times in a row a failed job is tried again with no new ask.
+const RETRIES: u32 = 3;
 
 /// Per job: runs, the sum and the most of the ms from an ask to its run's
 /// end, and failures.
@@ -289,10 +314,12 @@ pub(crate) mod counter {
     pub(crate) const UPLOAD_RELEASED_AHEAD: usize = 10;
     pub(crate) const UPLOAD_TRIMMED: usize = 11;
     /// Copies of buffer objects placed with other copies, committed, and of
-    /// the committed: for want of a heap, and as larger than a placed copy.
+    /// the committed: those that could have been placed under the switch
+    /// (no room ahead, no thread, a placement refused), and those larger
+    /// than a placed copy.
     pub(crate) const BO_PLACED: usize = 12;
     pub(crate) const BO_COMMITTED: usize = 13;
-    pub(crate) const BO_NO_HEAP: usize = 14;
+    pub(crate) const BO_FALLBACK: usize = 14;
     pub(crate) const BO_LARGE: usize = 15;
     /// Copies of memory the GPU owns placed with other copies, committed.
     pub(crate) const OWNED_PLACED: usize = 16;
@@ -384,7 +411,7 @@ pub(crate) fn line() {
     tracing::info!(
         "memory made ahead (since the start; worker {}): upload arenas ahead {} (taken {}, surplus {}, waited for a heap \
          {}) inline {} own buffers {}; upload heaps ahead {} inline {} kept empty {} released {} (by the worker {}, \
-         pending {} MB, trimmed {}); buffer-object copies placed {} committed {} (no heap {}, over 1 MiB {}); owned \
+         pending {} MB, trimmed {}); buffer-object copies placed {} committed {} (of them fallbacks {}, over 1 MiB {}); owned \
          copies placed {} committed {}; copy heaps made ahead: at the start {}, early {}, after a buffer object's miss \
          {}, after an owned miss {}; inline {}, refused by the budget {} times ({} retries), not made for want of \
          figures {}, reservations given back {}, surplus {}; card copies committed {}; texture heaps per pool {}/{}/{} \
@@ -394,7 +421,7 @@ pub(crate) fn line() {
         c(ARENA_AHEAD), c(ARENA_TAKEN), c(ARENA_SURPLUS), c(ARENA_WAITED), c(ARENA_INLINE), c(OWN_UPLOAD),
         c(UPLOAD_HEAP_AHEAD), c(UPLOAD_HEAP_INLINE), c(UPLOAD_KEPT), c(UPLOAD_RELEASED), c(UPLOAD_RELEASED_AHEAD),
         s(PENDING_RELEASE_MB), c(UPLOAD_TRIMMED),
-        c(BO_PLACED), c(BO_COMMITTED), c(BO_NO_HEAP), c(BO_LARGE), c(OWNED_PLACED), c(OWNED_COMMITTED),
+        c(BO_PLACED), c(BO_COMMITTED), c(BO_FALLBACK), c(BO_LARGE), c(OWNED_PLACED), c(OWNED_COMMITTED),
         c(COPY_HEAP_PREWARM), c(COPY_HEAP_EARLY), c(COPY_HEAP_UPLOADED_MISS), c(COPY_HEAP_OWNED_MISS),
         c(COPY_HEAP_INLINE), c(COPY_REFUSED), c(COPY_REFUSED_RETRIES), c(COPY_NO_FIGURES), c(COPY_CANCELLED),
         c(COPY_HEAP_SURPLUS), c(CARD_COPY),

@@ -222,10 +222,10 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64, may_make: bool) -> Option<(
             return None;
         }
     }
+    let heap = create(device, kind, true)?;
     if kind == Kind::Upload {
         crate::ahead::count(crate::ahead::counter::UPLOAD_HEAP_INLINE);
     }
-    let heap = create(device, kind, true)?;
     let mut free = BTreeMap::new();
     if HEAP > len {
         free.insert(len, HEAP - len);
@@ -323,7 +323,9 @@ pub(crate) fn make_upload_ahead() -> crate::ahead::Step {
         let mut pools = pools();
         let pool = &mut pools[Kind::Upload as usize];
         if pool.heaps.iter().flatten().count() >= AHEAD_MOST {
-            Some(heap)
+            // The takes reached the cap meanwhile: whether one left an arena's room decides what
+            // a waiting arena does.
+            Some((heap, has_room(pool)))
         } else {
             put_in(pool, Heap { heap, free: BTreeMap::from([(0, HEAP)]), free_bytes: HEAP });
             None
@@ -331,7 +333,15 @@ pub(crate) fn make_upload_ahead() -> crate::ahead::Step {
     };
     match surplus {
         // After the lock: `create` counted it, so its release is counted as any other.
-        Some(heap) => release(heap, Kind::Upload as usize),
+        Some((heap, room)) => {
+            release(heap, Kind::Upload as usize);
+            crate::ahead::count(crate::ahead::counter::UPLOAD_RELEASED_AHEAD);
+            if room {
+                crate::texevents::upload_room();
+            } else {
+                crate::texevents::upload_room_dropped();
+            }
+        }
         None => {
             crate::ahead::count(crate::ahead::counter::UPLOAD_HEAP_AHEAD);
             crate::texevents::upload_room();

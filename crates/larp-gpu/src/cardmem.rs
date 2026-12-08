@@ -157,6 +157,25 @@ struct Look {
 static LOOK: Mutex<Look> =
     Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed_since: 0, in_flight: 0 });
 
+impl Look {
+    /// What a new look does to the charges: what was placed since the last is
+    /// in the use now; reservations in flight are not, and stay.
+    fn reset_charges(&mut self) {
+        self.placed_since = 0;
+    }
+
+    /// A reservation's heap is in: its bytes count as placed this frame.
+    fn commit(&mut self, bytes: u64) {
+        self.in_flight = self.in_flight.saturating_sub(bytes);
+        self.placed_since = self.placed_since.saturating_add(bytes);
+    }
+
+    /// A reservation given back: only its own bytes.
+    fn cancel(&mut self, bytes: u64) {
+        self.in_flight = self.in_flight.saturating_sub(bytes);
+    }
+}
+
 fn lock_look() -> std::sync::MutexGuard<'static, Look> {
     LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -175,7 +194,7 @@ fn refresh(l: &mut Look, host: &crate::host::Host) {
         used,
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    l.placed_since = 0;
+    l.reset_charges();
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
@@ -289,13 +308,14 @@ fn admit(bytes: u64, in_flight: bool) -> Admit {
 /// of the budget.
 fn admit_in(l: &mut Look, bytes: u64, in_flight: bool) -> Admit {
     let Some(f) = l.figures else { return Admit::NoFigures };
-    if f.used + l.placed_since + l.in_flight + bytes > f.budget / 10 * 8 {
+    let with = f.used.saturating_add(l.placed_since).saturating_add(l.in_flight).saturating_add(bytes);
+    if with > f.budget / 10 * 8 {
         return Admit::Refused;
     }
     if in_flight {
-        l.in_flight += bytes;
+        l.in_flight = l.in_flight.saturating_add(bytes);
     } else {
-        l.placed_since += bytes;
+        l.placed_since = l.placed_since.saturating_add(bytes);
     }
     Admit::Granted
 }
@@ -331,9 +351,7 @@ impl Reservation {
     /// The heap is in: its bytes count as placed this frame, until the next
     /// look sees them in the use.
     pub(crate) fn commit(mut self) {
-        let mut l = lock_look();
-        l.in_flight = l.in_flight.saturating_sub(self.bytes);
-        l.placed_since += self.bytes;
+        lock_look().commit(self.bytes);
         self.bytes = 0;
     }
 }
@@ -341,9 +359,7 @@ impl Reservation {
 impl Drop for Reservation {
     fn drop(&mut self) {
         if self.bytes > 0 {
-            let mut l = lock_look();
-            l.in_flight = l.in_flight.saturating_sub(self.bytes);
-            drop(l);
+            lock_look().cancel(self.bytes);
             crate::ahead::count(crate::ahead::counter::COPY_CANCELLED);
         }
     }
@@ -486,10 +502,23 @@ mod tests {
         let mut l = look();
         assert_eq!(admit_in(&mut l, 16 << 20, true), Admit::Granted);
         assert_eq!(admit_in(&mut l, 16 << 20, false), Admit::Granted);
-        // What `refresh` does to the charges.
-        l.placed_since = 0;
-        assert_eq!(l.in_flight, 16 << 20);
+        l.reset_charges();
+        assert_eq!((l.placed_since, l.in_flight), (0, 16 << 20));
         assert_eq!(admit_in(&mut l, 84 << 20, false), Admit::Granted);
         assert_eq!(admit_in(&mut l, 1, false), Admit::Refused);
+    }
+
+    /// A reservation committed after a look moves its bytes from in flight to placed; one given
+    /// back takes only its own bytes.
+    #[test]
+    fn a_reservation_commits_or_cancels_its_own_bytes() {
+        let mut l = look();
+        assert_eq!(admit_in(&mut l, 16 << 20, true), Admit::Granted);
+        assert_eq!(admit_in(&mut l, 16 << 20, true), Admit::Granted);
+        l.reset_charges();
+        l.commit(16 << 20);
+        assert_eq!((l.placed_since, l.in_flight), (16 << 20, 16 << 20));
+        l.cancel(16 << 20);
+        assert_eq!((l.placed_since, l.in_flight), (16 << 20, 0));
     }
 }
