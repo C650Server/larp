@@ -3610,7 +3610,6 @@ impl State {
                     "draw: dropped, its tables' lists could not be made (a table nothing described, no scratch memory or \
                      no free slot)"
                 );
-                self.scratch.made = made;
                 return false;
             }
             // What the shader stores through root views and raw addresses is
@@ -3625,7 +3624,6 @@ impl State {
                 let Some(ready) = self.memory_ready(list, compute, writes) else {
                     self.scratch.made = made;
                     once!("draw: dropped, its shader reads title memory by address and no view heap holds its views");
-                    self.scratch.made = made;
                     return false;
                 };
                 Some(ready)
