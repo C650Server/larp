@@ -36,6 +36,17 @@ mod perm;
 
 type Why = &'static str;
 
+/// Opt-in bit-exact `v_mul_legacy_f32` constant simplification (`LARP_LEGACY_MUL_FORMS=1`;
+/// off by default, included in shader cache key).
+pub(super) fn legacy_mul_forms_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_LEGACY_MUL_FORMS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
 /// How an interpolation evaluates an input channel.
 #[derive(Debug, Clone, Copy)]
 enum Eval {
@@ -5379,6 +5390,16 @@ impl<'a> Lower<'a> {
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
+        // `k * x + +0.0` for finite `|k| > 1.0` matches console `v_mul_legacy_f32` bit-for-bit
+        // (`0 * inf/NaN = +0`, no denormal-to-zero underflow because `|k| > 1.0`) without emitting
+        // two compares + select; opt-in via `LARP_LEGACY_MUL_FORMS=1`.
+        if legacy_mul_forms_enabled()
+            && let Some(k) = self.s.m.float_k(a).or_else(|| self.s.m.float_k(b))
+            && k.is_finite()
+            && k.abs() > 1.0
+        {
+            return self.s.m.bin(c, Bin::Add, m, zero);
+        }
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let z = self.s.m.bin(c, Bin::Or, az, bz);

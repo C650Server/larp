@@ -11081,6 +11081,11 @@ impl Host {
         }
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
         let mut noted = PreludeNotes::default();
+        let mut pending_preludes: Vec<(
+            usize,
+            usize,
+            Vec<(ID3D12Resource, u64, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+        )> = Vec::new();
         // Where groups of `lists` end ([`Host::send_groups`]), and per run
         // the group its list is in.
         let mut ends: Vec<usize> = Vec::new();
@@ -11123,8 +11128,11 @@ impl Host {
             {
                 lists.push(Some(sync));
             }
-            if let Some(prelude) = list.prelude(&mut noted) {
-                lists.push(Some(prelude));
+            let fills = list.take_prelude_fills(&mut noted);
+            if !fills.is_empty() {
+                let slot = lists.len();
+                lists.push(None);
+                pending_preludes.push((slot, i, fills));
             }
             crate::cardzones::layers_before(i, queue);
             // A list given back with nothing recorded since (that of a
@@ -11162,6 +11170,36 @@ impl Host {
             groups_of.push(ends.len());
             if late && list.ends_at_write() {
                 ends.push(lists.len());
+            }
+        }
+        // Record queued card-fill preludes in parallel across worker threads
+        // when more than one run needs a prelude, keeping exact list slot order.
+        if pending_preludes.len() == 1 {
+            let (slot, run_idx, fills) = pending_preludes.pop().unwrap();
+            lists[slot] = runs[run_idx].record_prelude(fills);
+        } else if pending_preludes.len() >= 2 {
+            let n = pending_preludes.len();
+            let slots: Vec<usize> = pending_preludes.iter().map(|&(slot, _, _)| slot).collect();
+            let out: std::sync::Arc<Vec<std::sync::Mutex<Option<ID3D12CommandList>>>> =
+                std::sync::Arc::new((0..n).map(|_| std::sync::Mutex::new(None)).collect());
+            let jobs: Vec<Box<dyn FnOnce() + Send>> = pending_preludes
+                .into_iter()
+                .enumerate()
+                .map(|(k, (_, run_idx, fills))| {
+                    let list_addr = std::ptr::from_ref(runs[run_idx]) as usize;
+                    let out = out.clone();
+                    Box::new(move || {
+                        // SAFETY: `runs[run_idx]` lives until `wide_run` joins below and each
+                        // `HostList`'s `prelude` list/allocator is exclusive to that `HostList`.
+                        let host_list = unsafe { &*(list_addr as *const HostList) };
+                        let cmd = host_list.record_prelude(fills);
+                        *out[k].lock().unwrap_or_else(|e| e.into_inner()) = cmd;
+                    }) as Box<dyn FnOnce() + Send>
+                })
+                .collect();
+            crate::shadow::wide_run(jobs);
+            for (k, slot) in slots.into_iter().enumerate() {
+                lists[slot] = out[k].lock().unwrap_or_else(|e| e.into_inner()).take();
             }
         }
         // Copies of the textures the title reads by raw address
@@ -12365,13 +12403,24 @@ impl HostList {
         self.pass_state.load(Ordering::Relaxed) && self.pass_state.swap(false, Ordering::Relaxed)
     }
 
-    /// At submission: the list that runs just before this one with the
-    /// fills done on the card ([`fill_late`]), if it has any. What it
-    /// reads goes into `noted`.
-    fn prelude(&self, noted: &mut PreludeNotes) -> Option<ID3D12CommandList> {
-        let _zone = larp_tracy::zone!("list prelude");
+    /// Takes this list's card fills for submission-time prelude recording and
+    /// records the read copies into `noted`.
+    fn take_prelude_fills(
+        &self,
+        noted: &mut PreludeNotes,
+    ) -> Vec<(ID3D12Resource, u64, std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
         let fills = std::mem::take(&mut *self.card_fills.lock().unwrap_or_else(|e| e.into_inner()));
         noted.read.extend(fills.iter().map(|(_, _, shadow, _, _)| std::sync::Arc::as_ptr(shadow) as usize));
+        fills
+    }
+
+    /// At submission: records the list that runs just before this list with the
+    /// fills done on the card ([`fill_late`]).
+    fn record_prelude(
+        &self,
+        fills: Vec<(ID3D12Resource, u64, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    ) -> Option<ID3D12CommandList> {
+        let _zone = larp_tracy::zone!("list prelude");
         if fills.is_empty() {
             return None;
         }

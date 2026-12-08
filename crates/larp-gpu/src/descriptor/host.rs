@@ -365,6 +365,17 @@ pub(crate) static DEVICE_WRITES: [std::sync::atomic::AtomicU64; 2] =
 /// computed sampler index to.
 const SAMPLERS: u32 = 2048;
 
+/// Whether writing a buffer view over a buffer view keeps showing the old one
+/// until a draw or `heap_buffers` builds the new (`LARP_KEEP_BUFFERS=1`; off by default).
+fn keep_buffers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_KEEP_BUFFERS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
@@ -1900,6 +1911,19 @@ impl HostHeap {
                 }
             }
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
+            // A buffer view written over a buffer view: keep the old one until a
+            // draw or `heap_buffers` makes the new (`LARP_KEEP_BUFFERS=1`), avoiding
+            // a window where shaders indexing the slot read NULL and drop plants/shadows.
+            if later
+                && !self.sampler
+                && view.is_buffer()
+                && keep_buffers()
+                && prev_made != 0
+                && prev_made != REMADE_AWAY
+                && view_at(prev_made as u32, (prev_made >> 32) as u32).is_some_and(|old| old.is_buffer())
+            {
+                return Some(view);
+            }
             self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             let _making = for_draw.then(|| {
