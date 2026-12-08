@@ -826,7 +826,7 @@ thread_local! {
 
 fn exact_lds_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_EXACT_LDS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("LARP_EXACT_LDS").is_some_and(|v| v == "1"))
 }
 
 /// `LARP_WAVE_FOLDED_REPORT=1`: a `LARP-FOLD` line on stderr for each program the fold

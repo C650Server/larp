@@ -1269,8 +1269,8 @@ fn the_fold_switches_are_part_of_the_translation() {
     }
 }
 
-/// `lower::with_exact_lds` (enabled by default in `super::folded` via `LARP_EXACT_LDS`)
-/// emits ordered LDS barriers (`lds_meetings`) on folded wave64 compute programs with LDS.
+/// `lower::with_exact_lds` emits ordered LDS barriers (`lds_meetings`) on folded wave64
+/// compute programs with LDS, while `super::folded` without `LARP_EXACT_LDS=1` leaves `[0, 0]`.
 #[test]
 fn folded_lds_with_exact_lds_emits_ordered_barriers() {
     let mut c = Code::default();
@@ -1287,8 +1287,6 @@ fn folded_lds_with_exact_lds_emits_ordered_barriers() {
     let st = structure::structure(&p).expect("structure");
     let plain = lowered(&f, &p, &st);
     let exact = super::lower::with_exact_lds(|| lowered(&f, &p, &st));
-    let auto_folded = folded(&n);
     assert_eq!(plain.lds_meetings, [0, 0]);
     assert!(exact.lds_meetings[0] >= 4, "expected ordered LDS barriers, got {:?}", exact.lds_meetings);
-    assert_eq!(auto_folded.lds_meetings, exact.lds_meetings);
 }

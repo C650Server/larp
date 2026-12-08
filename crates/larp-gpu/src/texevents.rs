@@ -2181,9 +2181,10 @@ fn same_texture(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new: 
 /// Whether a slot written with an uncopied registry texture (`SHOWED_OTHER` /
 /// `SHOWED_COPIED`) keeps showing its old texture while the copy finishes
 /// (`LARP_KEEP_SHOWN`, default 1): 0: never (only in-place/moved/null);
-/// 1: keep copied same textures or compatible views with exact format match;
-/// 2: also keep swapped textures of the same dimension, slice range, and
-/// compatible channel class (e.g. `BC1` <-> `BC7` streaming pool swaps).
+/// 1: also keep `SHOWED_COPIED` when it is the same texture (`same_texture` or
+/// `same_but_place`) so copied descriptors never flash unfilled memory or show an
+/// unrelated texture; 2: also keep `SHOWED_OTHER` / `SHOWED_COPIED` of the same
+/// dimension, slice range, and compatible channel class.
 fn keep_shown() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
     *MODE.get_or_init(|| {
@@ -2220,13 +2221,21 @@ fn should_keep_swap(
 ) -> bool {
     match class {
         SHOWED_IN_PLACE | SHOWED_MOVED | SHOWED_NOTHING => true,
-        SHOWED_COPIED | SHOWED_OTHER if mode >= 1 => {
+        SHOWED_COPIED if mode >= 1 => {
             let Some((old_key, old_view)) = old else {
                 return false;
             };
             same_texture(old_key, old_view, new_key, desc)
                 || same_but_place(old_key, old_view, new_key, desc)
-                || compatible_view(old_view, desc, mode < 2)
+                || (mode >= 2 && compatible_view(old_view, desc, false))
+        }
+        SHOWED_OTHER if mode >= 2 => {
+            let Some((old_key, old_view)) = old else {
+                return false;
+            };
+            same_texture(old_key, old_view, new_key, desc)
+                || same_but_place(old_key, old_view, new_key, desc)
+                || compatible_view(old_view, desc, false)
         }
         _ => false,
     }
@@ -5017,12 +5026,13 @@ mod tests {
         assert!(!should_keep_swap(0, SHOWED_OTHER, Some((&ok, &ov_bc1)), &nk, &nd_bc1));
         assert!(!should_keep_swap(0, SHOWED_COPIED, Some((&ok, &ov_bc1)), &nk, &nd_bc1));
 
-        // Mode 1 holds exact-format swaps and copied descriptors of same format/dim.
-        assert!(should_keep_swap(1, SHOWED_OTHER, Some((&ok, &ov_bc1)), &nk, &nd_bc1));
-        assert!(should_keep_swap(1, SHOWED_COPIED, Some((&ok, &ov_bc1)), &nk, &nd_bc1));
-        assert!(!should_keep_swap(1, SHOWED_OTHER, Some((&ok, &ov_bc1)), &nk, &nd_bc7));
+        // Mode 1 holds copied descriptors only when they show the same texture (never another texture).
+        let same_ok = key_2d(512, 512, 71, 9);
+        assert!(should_keep_swap(1, SHOWED_COPIED, Some((&same_ok, &ov_bc1)), &same_ok, &nd_bc1));
+        assert!(!should_keep_swap(1, SHOWED_OTHER, Some((&ok, &ov_bc1)), &nk, &nd_bc1));
+        assert!(!should_keep_swap(1, SHOWED_COPIED, Some((&ok, &ov_bc1)), &nk, &nd_bc7));
 
-        // Mode 2 also holds cross-BC float swaps (BC1 <-> BC7), but never mixes dims or int/float.
+        // Mode 2 also holds compatible-format swaps (BC1 <-> BC7), but never mixes dims or int/float.
         assert!(should_keep_swap(2, SHOWED_OTHER, Some((&ok, &ov_bc1)), &nk, &nd_bc7));
         assert!(!should_keep_swap(2, SHOWED_OTHER, Some((&ok, &ov_bc1)), &nk, &nd_uint));
         assert!(!should_keep_swap(2, SHOWED_OTHER, Some((&ok, &ov_bc1)), &nk, &nd_3d));
