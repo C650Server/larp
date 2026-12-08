@@ -5066,7 +5066,10 @@ impl Deferred {
                         flush_all(&mut seg_idx, &mut seg, &mut out);
                         out.push(step);
                     }
-                    other => out.push(other),
+                    other => {
+                        flush_all(&mut seg_idx, &mut seg, &mut out);
+                        out.push(other);
+                    }
                 }
             }
             flush_all(&mut seg_idx, &mut seg, &mut out);

@@ -1914,7 +1914,8 @@ impl HostHeap {
             // A buffer view written over a buffer view: keep the old one until a
             // draw or `heap_buffers` makes the new (`LARP_KEEP_BUFFERS=1`), avoiding
             // a window where shaders indexing the slot read NULL and drop plants/shadows.
-            if later
+            if !again
+                && later
                 && !self.sampler
                 && view.is_buffer()
                 && keep_buffers()
