@@ -20,6 +20,11 @@ parser.add_argument(
     help="Console profile displayed in Discord status",
 )
 parser.add_argument(
+    "--title",
+    default="Grand Theft Auto VI",
+    help="Game title shown as the large image tooltip in Discord",
+)
+parser.add_argument(
     "--stop-file",
     default=None,
     help="Path to a sentinel file whose creation signals graceful shutdown",
@@ -173,7 +178,7 @@ try:
                 details="In-Game",
                 state=args.profile,
                 large_image="image",
-                large_text="Grand Theft Auto VI",
+                large_text=args.title,
                 start=session_start,
             )
         except Exception:
