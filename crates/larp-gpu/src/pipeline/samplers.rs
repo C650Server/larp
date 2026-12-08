@@ -19,14 +19,11 @@
 //!
 //! So is a [`GENERATION`]: blobs with static samplers written before it
 //! (larp 1.2.2 to 1.2.6-rc.1, whose names had none) are not read either, and
-//! their pipelines are compiled again from the primed order. The order and
-//! the places are those of the releases before; what changes is only that
-//! blobs already on disk are passed over once, since some read after an
-//! upgrade sampled wrongly while the ones written afresh by the same order
-//! did not. Only larp's own blob names change:
-//! the serialized root signatures stay byte for byte the same, so the
-//! driver's own shader cache still serves what it holds, and pipelines
-//! without static samplers, AMD, Intel and Wine are as before.
+//! their pipelines are compiled again, once, in the same order and places.
+//! Only larp's own blob names change: the serialized root signatures stay
+//! byte for byte the same, so the driver's own shader cache still serves
+//! what it holds, and pipelines without static samplers, AMD, Intel and Wine
+//! are as before.
 //!
 //! The same idea as Darner's static sampler order (TrustNo1/Darner,
 //! GPL-3.0-or-later) and its Wine version in larpcity/larp #1008.
