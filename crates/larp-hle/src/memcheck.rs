@@ -26,7 +26,7 @@
 //! What is kept, and what is guaranteed:
 //! - A region is what `VirtualQuery` answered: `[BaseAddress, BaseAddress +
 //!   RegionSize)`, its protection and its type. Only committed, readable
-//!   regions are kept, for [`TTL_MS`] (200 ms), at most [`MOST_REGIONS`],
+//!   regions are kept, for [`TTL_MS`] (30 s), at most [`MOST_REGIONS`],
 //!   shared by every thread.
 //! - A copy starts only on a range that was committed, of the right
 //!   protection and inside one region when it was checked, never a guard
@@ -56,9 +56,9 @@ use windows_sys::Win32::System::Memory::{
 };
 
 /// How long a region stays kept, in ms.
-pub const TTL_MS: u64 = 200;
+pub const TTL_MS: u64 = 30_000;
 /// Regions kept at most.
-pub const MOST_REGIONS: usize = 64;
+pub const MOST_REGIONS: usize = 512;
 
 const READ_FLAGS: u32 =
     PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
