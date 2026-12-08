@@ -1119,9 +1119,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // Opening title pages before file I/O leaves them exposed throughout
         // the disk wait, and reports a write even if no bytes could be read.
         let bytes = if options & MEMORY_SOURCE == 0 {
-            let mut data = vec![0; size];
-            read_into(request, &mut data).map_err(|hr| fail(hr, "reading the plain source"))?;
-            Some(data)
+            Some(read_file_bytes(request).map_err(|hr| fail(hr, "reading the plain source"))?)
         } else { None };
         return stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
@@ -1291,6 +1289,31 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
+/// Reads `request.source_size` bytes from `request.source` (`File`) after checking
+/// the requested `[offset, offset + source_size)` lies within the file's length so
+/// past-EOF requests never allocate multi-GiB scratch buffers before failing.
+fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
+    let size = request.source_size as usize;
+    if size == 0 {
+        return Ok(Vec::new());
+    }
+    // SAFETY: a file object we created; the title keeps it open.
+    let file = &unsafe { &*request.source.cast::<Instance<File>>() }
+        .state
+        .file;
+    let file_len = file.metadata().map_err(|error| from_win32(&error))?.len();
+    if request
+        .offset
+        .checked_add(u64::from(request.source_size))
+        .is_none_or(|end| end > file_len)
+    {
+        return Err(END_OF_FILE);
+    }
+    let mut bytes = vec![0; size];
+    read_into(request, &mut bytes)?;
+    Ok(bytes)
+}
+
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
 fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
@@ -1301,9 +1324,7 @@ fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(Cow::Borrowed(bytes));
     }
-    let mut bytes = vec![0; size];
-    read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    Ok(Cow::Owned(read_file_bytes(request)?))
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
@@ -1937,5 +1958,33 @@ mod queue_tests {
         );
         larp_gpu::mips::release(handle);
         release(q);
+    }
+
+    #[test]
+    fn past_eof_file_read_fails_without_allocating_source_size() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("larp_dstorage_eof_test_{}.bin", std::process::id()));
+        std::fs::write(&path, b"hello").unwrap();
+        let std_file = std::fs::File::open(&path).unwrap();
+        let file = Instance::create(
+            Object::new("dstorage file", &FILE_VTABLE),
+            File { file: std_file, id: None },
+        );
+        let req = Request {
+            options: 0,
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            destination_size: u32::MAX,
+            source: file.cast(),
+            offset: 2,
+            source_size: u32::MAX,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        assert_eq!(read_file_bytes(&req), Err(END_OF_FILE));
+        assert_eq!(read_source(&req).unwrap_err(), END_OF_FILE);
+        release(file.cast::<Instance<File>>());
+        let _ = std::fs::remove_file(&path);
     }
 }
