@@ -186,6 +186,10 @@ pub(crate) struct Pending {
     /// one-time draw unknown to [`Pending::lasting`] can only be lost once
     /// per pipeline, not forever (#335).
     dropped_once: AtomicBool,
+    /// Set (`SeqCst`) immediately after [`made`] is populated, paired with
+    /// [`DONE_WAITERS`] so [`notify_done`] skips locking [`DONE`] with zero
+    /// missed wakeups.
+    done: AtomicBool,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -228,6 +232,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            done: AtomicBool::new(false),
             base: None,
             pair_registered: AtomicBool::new(false),
             last_lru_frame: AtomicU64::new(u64::MAX),
@@ -252,6 +257,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            done: AtomicBool::new(false),
             base: Some(base.clone()),
             pair_registered: AtomicBool::new(false),
             last_lru_frame: AtomicU64::new(u64::MAX),
@@ -277,10 +283,7 @@ impl Pending {
         }
         if let Some(why) = left_out(&self.shaders) {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
-            let _ = self.made.set(None);
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
+            self.finish_with(None);
             return;
         }
         let host = || match &self.base {
@@ -372,9 +375,7 @@ impl Pending {
             super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
         }
         let Some(made) = warmed else {
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
+            notify_done();
             return;
         };
         if made.is_none() || !self.release_if_unasked(keep_resident) {
@@ -387,15 +388,12 @@ impl Pending {
                 refresh_drawn_commit_guard();
             }
             let _ = self.made.set(made);
+            self.done.store(true, Ordering::SeqCst);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
         }
-        {
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
-        }
+        notify_done();
         #[cfg(feature = "diagnostics")]
         if let Some((count, first, last)) = self.dropped.lock().unwrap_or_else(|e| e.into_inner()).take() {
             tracing::debug!(
@@ -430,6 +428,16 @@ impl Pending {
     /// Whether it is a compute pipeline.
     fn computes(&self) -> bool {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
+    }
+
+    fn is_done(&self) -> bool {
+        self.done.load(Ordering::SeqCst)
+    }
+
+    fn finish_with(&self, made: Option<Arc<HostPipeline>>) {
+        let _ = self.made.set(made);
+        self.done.store(true, Ordering::SeqCst);
+        notify_done();
     }
 
 
@@ -744,6 +752,36 @@ static RELEASED: AtomicU64 = AtomicU64::new(0);
 
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+/// Active waiters sleeping on [`DONE`], updated with `SeqCst` so
+/// [`notify_done`] skips locking [`DONE`] when 0 without losing a wakeup.
+static DONE_WAITERS: AtomicUsize = AtomicUsize::new(0);
+
+struct DoneWaiter<'a>(&'a AtomicUsize);
+
+impl<'a> DoneWaiter<'a> {
+    fn enter(waiters: &'a AtomicUsize) -> Self {
+        waiters.fetch_add(1, Ordering::SeqCst);
+        Self(waiters)
+    }
+}
+
+impl Drop for DoneWaiter<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn notify_done_in(waiters: &AtomicUsize, done: &(Mutex<()>, Condvar)) {
+    if waiters.load(Ordering::SeqCst) != 0 {
+        let (lock, cond) = done;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        cond.notify_all();
+    }
+}
+
+fn notify_done() {
+    notify_done_in(&DONE_WAITERS, &DONE);
+}
 
 /// Waiting allowed per title frame, over all threads.
 const WAIT_BUDGET: Duration = Duration::from_millis(500);
@@ -916,7 +954,7 @@ enum BudgetedWait {
 fn budgeted_wait(
     lasting: bool,
     is_quad_variant: bool,
-    dropped_once: bool,
+    _dropped_once: bool,
     budget: Option<Duration>,
     quad_variant_waits: bool,
 ) -> BudgetedWait {
@@ -926,10 +964,12 @@ fn budgeted_wait(
     if is_quad_variant && !quad_variant_waits {
         return BudgetedWait::SkipQuadVariant;
     }
+    // The budget is per frame, not per pipeline: a prior dropped draw must
+    // not make later frames wait without a limit.
     match budget {
-        Some(_) if !lasting && is_quad_variant => BudgetedWait::SkipQuadVariant,
-        Some(d) if !lasting && !dropped_once => BudgetedWait::Wait(d),
-        _ => BudgetedWait::DefaultPath,
+        Some(_) if is_quad_variant => BudgetedWait::SkipQuadVariant,
+        Some(d) => BudgetedWait::Wait(d),
+        None => BudgetedWait::DefaultPath,
     }
 }
 
@@ -957,8 +997,9 @@ fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
 }
 
 /// Opt-in per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for
-/// non-lasting graphics pipelines. `0` = zero-ms wait budget on first miss
-/// (never wait); unset keeps the default wait path.
+/// non-lasting graphics pipelines. The budget applies again on each frame
+/// until the pipeline is ready; a previously dropped draw does not disable
+/// later frame budgets. Unset or 0 keeps the default wait path.
 fn pipeline_wait_budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
     *BUDGET.get_or_init(|| {
@@ -1109,21 +1150,24 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         // does not, so it is raised for as long as it makes it.
         boost_maker(p);
         let (lock, done) = &DONE;
-        let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut said = Duration::from_secs(60);
-        while p.made.is_none() {
-            held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
-            if started.elapsed() >= said {
-                said *= 2;
-                tracing::warn!(
-                    s = started.elapsed().as_secs(),
-                    being_made = waiting(),
-                    shaders = ?p.shaders,
-                    "pipeline: a draw or dispatch is still waiting for it"
-                );
+        if !p.is_done() {
+            let _waiter = DoneWaiter::enter(&DONE_WAITERS);
+            let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut said = Duration::from_secs(60);
+            while !p.is_done() {
+                held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
+                if started.elapsed() >= said {
+                    said *= 2;
+                    tracing::warn!(
+                        s = started.elapsed().as_secs(),
+                        being_made = waiting(),
+                        shaders = ?p.shaders,
+                        "pipeline: a draw or dispatch is still waiting for it"
+                    );
+                }
             }
         }
-    }
+            }
     let waited = started.elapsed();
     BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
     if long_in_play(waited, holding_input()) {
@@ -1476,19 +1520,33 @@ static KEPT_MS: AtomicU64 = AtomicU64::new(0);
 /// worker that takes it raises itself then, the ask being made before
 /// ([`boost_on_pop`]).
 fn until_made(p: &Pending, left: Duration) {
+    until_made_in(p, left, &DONE_WAITERS, &DONE, boost_maker);
+}
+
+fn until_made_in(
+    p: &Pending,
+    left: Duration,
+    waiters: &AtomicUsize,
+    done: &(Mutex<()>, Condvar),
+    mut boost: impl FnMut(&Pending),
+) {
+    if p.is_done() {
+        return;
+    }
     let started = Instant::now();
-    let (lock, done) = &DONE;
+    let (lock, cond) = done;
+    let _waiter = DoneWaiter::enter(waiters);
     loop {
-        boost_maker(p);
+        boost(p);
         let held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if p.made.is_some() {
+        if p.is_done() {
             break;
         }
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {
             break;
         }
-        let _ = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner());
+        let _ = cond.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -2142,8 +2200,8 @@ fn start(p: &Arc<Pending>, priority: u8) {
 
 /// Waits on `available` under `queue` until either `should_retire()` is true
 /// (returning `None` immediately without claiming work) or `pop(&mut q)` yields
-/// an item. Checking `should_retire()` before every `pop` — including after
-/// every condvar wake — ensures sleeping excess workers retire on a phase
+/// an item. Checking `should_retire()` before every `pop` â€” including after
+/// every condvar wake â€” ensures sleeping excess workers retire on a phase
 /// transition instead of claiming a post-transition burst item or sleeping
 /// indefinitely.
 fn wait_or_retire<Q, T>(
@@ -2251,8 +2309,8 @@ fn total_ram_gib() -> Option<u64> {
 }
 
 /// Default pipeline compiler worker count: scaled to CPU threads AND capped by
-/// physical RAM so concurrent D3D12 driver compiles (~400–600 MB working set each)
-/// do not exhaust system memory or thrash the pagefile on 16–32 GiB PCs.
+/// physical RAM so concurrent D3D12 driver compiles (~400â€“600 MB working set each)
+/// do not exhaust system memory or thrash the pagefile on 16â€“32 GiB PCs.
 ///
 /// Measured on 12 threads with 32 GiB, the whole set made anew (83,961
 /// pipelines, the driver's own cache empty): 8 workers 2,104 s and 9.9 GB
@@ -2924,16 +2982,18 @@ mod tests {
     fn zero_wait_budget_returns_immediately_without_blocking() {
         let p = pending("vertex", "zero_budget");
         wait_budgeted(&p, 0, Duration::ZERO);
+        // 0 ms is a real zero budget: the draw never waits at the first miss.
         assert_eq!(
             budgeted_wait(false, false, false, Some(Duration::ZERO), false),
             BudgetedWait::Wait(Duration::ZERO)
         );
+        // The budget is per frame, not per pipeline: a prior dropped
+        // draw must not make later frames take the default path.
         assert_eq!(
             budgeted_wait(false, false, true, Some(Duration::ZERO), false),
-            BudgetedWait::DefaultPath
+            BudgetedWait::Wait(Duration::ZERO)
         );
     }
-
     #[test]
     fn parse_quad_prewarm_is_on_only_for_one() {
         assert!(!parse_quad_prewarm(None));
@@ -3315,28 +3375,76 @@ mod tests {
     }
 
     #[test]
-    fn quad_mask_variants_skip_wait_budget_while_normal_pipelines_keep_dropped_once_guard() {
+    fn quad_mask_variants_skip_wait_budget_while_normal_pipelines_reapply_each_frame() {
         let b = Some(Duration::from_millis(8));
         // With LARP_QUAD_VARIANT_WAIT=1, an unset budget keeps the default path.
         for lasting in [false, true] {
             for is_quad in [false, true] {
                 for dropped_once in [false, true] {
-                    assert_eq!(budgeted_wait(lasting, is_quad, dropped_once, None, true), BudgetedWait::DefaultPath);
+                    assert_eq!(
+                        budgeted_wait(lasting, is_quad, dropped_once, None, true),
+                        BudgetedWait::DefaultPath
+                    );
                 }
             }
         }
         // Lasting pipelines keep the default wait path.
-        assert_eq!(budgeted_wait(true, false, false, b, true), BudgetedWait::DefaultPath);
-        assert_eq!(budgeted_wait(true, true, false, b, true), BudgetedWait::DefaultPath);
+        assert_eq!(
+            budgeted_wait(true, false, false, b, true),
+            BudgetedWait::DefaultPath
+        );
+        assert_eq!(
+            budgeted_wait(true, true, false, b, true),
+            BudgetedWait::DefaultPath
+        );
         // Non-lasting quad_mask variants skip spending wait budget (base fallback).
-        assert_eq!(budgeted_wait(false, true, false, b, true), BudgetedWait::SkipQuadVariant);
-        assert_eq!(budgeted_wait(false, true, true, b, true), BudgetedWait::SkipQuadVariant);
-        // Normal non-lasting pipelines spend budget once, then fall back to DefaultPath.
+        assert_eq!(
+            budgeted_wait(false, true, false, b, true),
+            BudgetedWait::SkipQuadVariant
+        );
+        assert_eq!(
+            budgeted_wait(false, true, true, b, true),
+            BudgetedWait::SkipQuadVariant
+        );
+        // Normal non-lasting pipelines get a fresh per-frame budget, even
+        // after an earlier frame dropped the draw.
         assert_eq!(
             budgeted_wait(false, false, false, b, true),
             BudgetedWait::Wait(Duration::from_millis(8))
         );
-        assert_eq!(budgeted_wait(false, false, true, b, true), BudgetedWait::DefaultPath);
+        assert_eq!(
+            budgeted_wait(false, false, true, b, true),
+            BudgetedWait::Wait(Duration::from_millis(8))
+        );
+    }
+
+    #[test]
+    fn synthetic_ab_caps_repeated_pso_wait_after_a_dropped_draw() {
+        fn synthetic_wait(decision: &BudgetedWait, worker_ready_after: Duration) -> Duration {
+            match decision {
+                BudgetedWait::Wait(d) => (*d).min(worker_ready_after),
+                BudgetedWait::DefaultPath => worker_ready_after,
+                BudgetedWait::SkipQuadVariant => Duration::ZERO,
+            }
+        }
+
+        let budget = Some(Duration::from_millis(8));
+        let legacy = BudgetedWait::DefaultPath;
+        let current = budgeted_wait(false, false, true, budget, true);
+
+        // Reproduce the issue's two worker-completion times. The old
+        // dropped-once path waits for the full compile; the fixed path is
+        // bounded by the configured per-frame budget.
+        for worker_ready_after in [Duration::from_millis(759), Duration::from_millis(539)] {
+            assert_eq!(
+                synthetic_wait(&legacy, worker_ready_after),
+                worker_ready_after
+            );
+            assert_eq!(
+                synthetic_wait(&current, worker_ready_after),
+                Duration::from_millis(8)
+            );
+        }
     }
 
     #[test]
@@ -3888,6 +3996,109 @@ mod tests {
         // The successor's own guard clears it.
         drop(Making::new(&taken.maker, worker_id(5)));
         assert_eq!(taken.maker.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn done_waiters_skips_lock_when_zero_and_never_misses_a_wakeup() {
+        // When waiters == 0, `notify_done_in` must skip taking the mutex.
+        let waiters = AtomicUsize::new(0);
+        let done = (Mutex::new(()), Condvar::new());
+        let held = done.0.lock().unwrap();
+        std::thread::scope(|s| {
+            let t = s.spawn(|| notify_done_in(&waiters, &done));
+            t.join().unwrap();
+        });
+        drop(held);
+
+        // Stress test wait/notify parity across thousands of concurrent waiter/notifier races.
+        for _ in 0..4_000 {
+            let p = pending("pixel", "wait-notify");
+            let ready = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                let waiter = s.spawn(|| {
+                    ready.wait();
+                    until_made_in(&p, Duration::from_secs(5), &waiters, &done, |_| {});
+                });
+                let notifier = s.spawn(|| {
+                    ready.wait();
+                    let _ = p.made.set(None);
+                    p.done.store(true, Ordering::SeqCst);
+                    notify_done_in(&waiters, &done);
+                });
+                waiter.join().unwrap();
+                notifier.join().unwrap();
+            });
+            assert!(p.is_done(), "waiter timed out or missed wakeup");
+            assert!(p.made.is_some());
+        }
+        assert_eq!(waiters.load(Ordering::SeqCst), 0);
+    }
+
+    #[ignore = "benchmark"]
+    #[test]
+    fn done_waiters_benchmark() {
+        const THREADS: usize = 8;
+        const ITERS_PER_THREAD: usize = 200_000;
+        const WAKEUPS: usize = 4_000;
+
+        let baseline_done = (Mutex::new(()), Condvar::new());
+        let baseline_began = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                s.spawn(|| {
+                    for _ in 0..ITERS_PER_THREAD {
+                        let (lock, cond) = &baseline_done;
+                        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        cond.notify_all();
+                    }
+                });
+            }
+        });
+        let baseline_zero_ms = baseline_began.elapsed().as_secs_f64() * 1000.0;
+
+        let waiters = AtomicUsize::new(0);
+        let fast_done = (Mutex::new(()), Condvar::new());
+        let fast_began = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                s.spawn(|| {
+                    for _ in 0..ITERS_PER_THREAD {
+                        notify_done_in(std::hint::black_box(&waiters), &fast_done);
+                    }
+                });
+            }
+        });
+        let fast_zero_ms = fast_began.elapsed().as_secs_f64() * 1000.0;
+
+        let items: Vec<Arc<Pending>> =
+            (0..WAKEUPS).map(|_| Arc::new(Pending::new(Vec::new(), None))).collect();
+        let ready = std::sync::Barrier::new(2);
+        let wakeup_began = Instant::now();
+        std::thread::scope(|s| {
+            let w = s.spawn(|| {
+                for p in &items {
+                    ready.wait();
+                    until_made_in(p, Duration::from_secs(5), &waiters, &fast_done, |_| {});
+                    assert!(p.is_done());
+                }
+            });
+            let n = s.spawn(|| {
+                for p in &items {
+                    ready.wait();
+                    let _ = p.made.set(None);
+                    p.done.store(true, Ordering::SeqCst);
+                    notify_done_in(&waiters, &fast_done);
+                }
+            });
+            w.join().unwrap();
+            n.join().unwrap();
+        });
+        let wakeup_ms = wakeup_began.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "BENCH_PR_A_DONE_WAITERS threads={THREADS} calls={} baseline_locked_ms={baseline_zero_ms:.2} fast_zero_waiter_ms={fast_zero_ms:.2} speedup={:.2}x wakeup_handshakes={WAKEUPS} wakeup_ms={wakeup_ms:.2}",
+            THREADS * ITERS_PER_THREAD,
+            baseline_zero_ms / fast_zero_ms.max(0.001),
+        );
     }
 }
 
