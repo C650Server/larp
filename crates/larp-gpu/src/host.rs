@@ -3313,16 +3313,12 @@ fn create() -> windows::core::Result<Host> {
         if background_work_off(std::env::var("LARP_D3D12_BACKGROUND").ok().as_deref()) {
             match device.cast::<ID3D12Device6>() {
                 Ok(device6) => {
-                    // SAFETY: the device outlives the call; no event or
-                    // measurement answer is asked for.
-                    let set = unsafe {
-                        device6.SetBackgroundProcessingMode(
-                            D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
-                            D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
-                            None,
-                            None,
-                        )
-                    };
+                    let set = device6.SetBackgroundProcessingMode(
+                        D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+                        D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
+                        None,
+                        None,
+                    );
                     match set {
                         Ok(()) => tracing::info!(
                             "host device: the runtime's background work is off (LARP_D3D12_BACKGROUND=0)"
