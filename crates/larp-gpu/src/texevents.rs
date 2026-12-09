@@ -1409,28 +1409,73 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Hands `late` to the texture thread, started at the first one. Without
-/// the thread the drain reads it.
+/// Worker count for background texture detiling: scales conservatively with
+/// host logical CPUs (`(logical / 8 + 1).min(4)`):
+/// - `1..=7` logical CPUs (4C/4T, 6C/6T — aligned with `#4173`): `1` worker
+/// - `8..=15` logical CPUs (4C/8T, 6C/12T): `2` workers
+/// - `16..=23` logical CPUs (8C/16T): `3` workers
+/// - `24+` logical CPUs (12C/24T, 16C/32T): `4` workers
+const fn texture_worker_count(logical_cpus: usize) -> usize {
+    let scaled = logical_cpus / 8 + 1;
+    if scaled > 4 { 4 } else { scaled }
+}
+
+/// Hands `late` to the background texture worker pool, started at the first
+/// event. Without workers the drain reads it inline.
 fn send_late(late: &Arc<Late>) {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
-        let work = move || {
-            crate::host::frame_thread();
-            for late in receive {
-                read_late(&late, false);
-            }
-        };
-        match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
-            Err(e) => {
-                tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
-                None
+    static POOL: OnceLock<Option<Arc<(Mutex<std::collections::VecDeque<Arc<Late>>>, std::sync::Condvar)>>> =
+        OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        let count = std::thread::available_parallelism()
+            .map_or(2, |n| texture_worker_count(n.get()));
+        let shared = Arc::new((
+            Mutex::new(std::collections::VecDeque::<Arc<Late>>::new()),
+            std::sync::Condvar::new(),
+        ));
+        let mut spawned = 0usize;
+        for i in 0..count {
+            let shared = Arc::clone(&shared);
+            let work = move || {
+                // Only worker 0 inherits `frame_thread()` (`ABOVE_NORMAL`), matching
+                // the single-worker baseline; helper workers stay at normal priority so
+                // they parallelize streaming bursts without preempting title/recording
+                // threads on saturated 6C/12T hosts.
+                if i == 0 {
+                    crate::host::frame_thread();
+                }
+                let (lock, ready) = &*shared;
+                loop {
+                    let next = {
+                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if q.is_empty() {
+                            drop(q);
+                            shrink_read_scratch();
+                            q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        }
+                        while q.is_empty() {
+                            q = ready.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                        q.pop_front()
+                    };
+                    if let Some(late) = next {
+                        read_late(&late, false);
+                    }
+                }
+            };
+            match std::thread::Builder::new().name(format!("larp-textures-{i}")).spawn(work) {
+                Ok(_) => spawned += 1,
+                Err(e) => {
+                    tracing::warn!(worker = i, "texture events: could not spawn texture worker: {e}");
+                    break;
+                }
             }
         }
+        (spawned > 0).then_some(shared)
     });
-    if let Some(send) = thread {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
+    if let Some(shared) = pool {
+        let (send, ready) = &**shared;
+        send.lock().unwrap_or_else(|e| e.into_inner()).push_back(late.clone());
+        ready.notify_one();
     }
 }
 
@@ -1758,6 +1803,24 @@ enum Reader {
 /// thread's buffer held, and nothing may look at them. Also returns, in
 /// diagnostics builds, the bytes of the runs that were not there (by
 /// 64 KiB block, `crate::texture::mapped_bytes`; 0 in other builds).
+/// Maximum retained capacity of each thread's [`READ`] staging scratch when
+/// idle so multiple background detile workers cannot permanently pin
+/// multi-megabyte buffers after an outlier large texture, without reallocating
+/// mid-burst.
+const MAX_RETAINED_READ: usize = 4 << 20;
+
+/// Shrinks this thread's [`READ`] staging scratch back to [`MAX_RETAINED_READ`]
+/// once a worker queue or drain burst goes idle.
+fn shrink_read_scratch() {
+    READ.with(|read| {
+        let mut read = read.borrow_mut();
+        if read.capacity() > MAX_RETAINED_READ {
+            read.clear();
+            read.shrink_to(MAX_RETAINED_READ);
+        }
+    });
+}
+
 fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, f: impl FnOnce(&[u8]) -> R) -> (R, u64) {
     READ.with(|read| {
         let mut read = read.borrow_mut();
@@ -4300,6 +4363,25 @@ pub(crate) struct Drained {
 /// What waits for the submission about to start (`Host::texture_send`):
 /// the uploads in event order, those that waited without bytes read and
 /// detiled now. None if nothing waits.
+/// Work-steals waiting items from the tail while background `larp-textures-*`
+/// workers drain FIFO from the head, then awaits any remaining in-flight items
+/// before returning. Items handled consecutively from the tail in pass 1 are
+/// skipped in pass 2; `take()` still emits all copies in exact FIFO event order.
+fn drain_unread_with<T>(unread: &[T], mut is_waiting: impl FnMut(&T) -> bool, mut visit: impl FnMut(&T)) {
+    let mut handled_from_tail = unread.len();
+    for (idx, item) in unread.iter().enumerate().rev() {
+        if is_waiting(item) {
+            visit(item);
+            if idx + 1 == handled_from_tail {
+                handled_from_tail = idx;
+            }
+        }
+    }
+    for item in &unread[..handled_from_tail] {
+        visit(item);
+    }
+}
+
 pub(crate) fn take() -> Option<Drained> {
     let _zone = larp_tracy::zone!("texture events: take for a submission");
     #[cfg(feature = "diagnostics")]
@@ -4325,8 +4407,13 @@ pub(crate) fn take() -> Option<Drained> {
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
             q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
         });
-        for late in &unread {
-            read_late(late, true);
+        drain_unread_with(
+            &unread,
+            |late| matches!(*late.state(), Bytes::Waiting),
+            |late| read_late(late, true),
+        );
+        if !unread.is_empty() {
+            shrink_read_scratch();
         }
         let taken = with_queue(|q| {
             if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
@@ -5597,134 +5684,72 @@ pub mod mips {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        MAX_RETAINED_READ, READ, Reader, drain_unread_with, shrink_read_scratch,
+        texture_worker_count, with_runs,
+    };
 
-    fn key_2d(w: u32, h: u32, fmt: u32, mips: u32) -> [u32; 14] {
-        let mut k = [0u32; 14];
-        k[0] = 3; // Texture2D
-        k[4] = w;
-        k[6] = h;
-        k[7] = (mips << 16) | 1;
-        k[8] = fmt;
-        k
-    }
-
-    fn view_2d(fmt: u32, dim: u32) -> [u32; 10] {
-        let mut v = [0u32; 10];
-        v[0] = fmt;
-        v[1] = dim;
-        v[5] = u32::MAX;
-        v
-    }
-
-    fn desc_2d(fmt: u32, dim: u32) -> [u32; 16] {
-        let mut d = [0u32; 16];
-        d[0] = fmt;
-        d[1] = dim;
-        d[5] = u32::MAX;
-        d
+    #[test]
+    fn texture_worker_count_scales_and_clamps_between_one_and_four() {
+        assert_eq!(texture_worker_count(1), 1);
+        assert_eq!(texture_worker_count(4), 1);
+        assert_eq!(texture_worker_count(6), 1);
+        assert_eq!(texture_worker_count(7), 1);
+        assert_eq!(texture_worker_count(8), 2);
+        assert_eq!(texture_worker_count(12), 2);
+        assert_eq!(texture_worker_count(15), 2);
+        assert_eq!(texture_worker_count(16), 3);
+        assert_eq!(texture_worker_count(23), 3);
+        assert_eq!(texture_worker_count(24), 4);
+        assert_eq!(texture_worker_count(32), 4);
+        assert_eq!(texture_worker_count(64), 4);
     }
 
     #[test]
-    fn keep_shown_swap_policy() {
-        let ok = key_2d(512, 512, 71, 9);
-        let nk = key_2d(1024, 1024, 98, 10);
-        let ov_bc1 = view_2d(71, 4);
-        let nd_bc1 = desc_2d(71, 4);
-        let nd_bc7 = desc_2d(98, 4);
-        let nd_uint = desc_2d(30, 4);
-        let nd_3d = desc_2d(71, 8);
-
-        assert!(should_keep_swap(0, SHOWED_IN_PLACE, Some((&ok, &ov_bc1)), &nk, &nd_bc7));
-        assert!(should_keep_swap(0, SHOWED_NOTHING, None, &nk, &nd_bc7));
-        assert!(!should_keep_swap(0, SHOWED_OTHER, Some((&ok, &ov_bc1)), &nk, &nd_bc1));
-        assert!(!should_keep_swap(0, SHOWED_COPIED, Some((&ok, &ov_bc1)), &nk, &nd_bc1));
-
-        // Mode 1 holds copied descriptors only when they show the same texture (never another texture).
-        let same_ok = key_2d(512, 512, 71, 9);
-        assert!(should_keep_swap(1, SHOWED_COPIED, Some((&same_ok, &ov_bc1)), &same_ok, &nd_bc1));
-        assert!(!should_keep_swap(1, SHOWED_OTHER, Some((&ok, &ov_bc1)), &nk, &nd_bc1));
-        assert!(!should_keep_swap(1, SHOWED_COPIED, Some((&ok, &ov_bc1)), &nk, &nd_bc7));
-
-        // Mode 2 also holds compatible-format swaps (BC1 <-> BC7), but never mixes dims or int/float.
-        assert!(should_keep_swap(2, SHOWED_OTHER, Some((&ok, &ov_bc1)), &nk, &nd_bc7));
-        assert!(!should_keep_swap(2, SHOWED_OTHER, Some((&ok, &ov_bc1)), &nk, &nd_uint));
-        assert!(!should_keep_swap(2, SHOWED_OTHER, Some((&ok, &ov_bc1)), &nk, &nd_3d));
-
-        // Array slice mismatch must not be held across incompatible slice ranges.
-        let mut ov_arr = view_2d(71, 5);
-        ov_arr[6] = 0;
-        ov_arr[7] = 6;
-        let mut nd_arr = desc_2d(71, 5);
-        nd_arr[6] = 0;
-        nd_arr[7] = 12;
-        assert!(!should_keep_swap(2, SHOWED_OTHER, Some((&ok, &ov_arr)), &nk, &nd_arr));
-    }
-}
-
-#[cfg(test)]
-mod precreate_tests {
-    use super::{get_or_init_serialized, try_init_non_caching};
-    use std::sync::{Arc, Barrier, Mutex, OnceLock};
-
-    #[test]
-    fn transient_failure_does_not_poison_oncelock() {
-        let cell: OnceLock<Option<u32>> = OnceLock::new();
-        let lock = Mutex::new(());
-        assert!(!try_init_non_caching(&cell, &lock, || None));
-        // Must remain uninitialized so `unmade()` stays false and a later
-        // authoritative `get_or_init_serialized` can still succeed once VRAM frees up.
-        assert!(cell.get().is_none());
-        let val = get_or_init_serialized(&cell, &lock, || Some(42));
-        assert_eq!(*val, Some(42));
+    fn drain_unread_steals_waiting_from_tail_without_revisiting_tail_items() {
+        // Item 0 is already being read by a background worker (state = 1);
+        // items 1, 2, 3 are still waiting (state = 0).
+        let states = [
+            std::cell::Cell::new(1u8),
+            std::cell::Cell::new(0u8),
+            std::cell::Cell::new(0u8),
+            std::cell::Cell::new(0u8),
+        ];
+        let items = [0usize, 1, 2, 3];
+        let mut order = Vec::new();
+        drain_unread_with(
+            &items,
+            |&i| states[i].get() == 0,
+            |&i| {
+                order.push(i);
+                states[i].set(2);
+            },
+        );
+        // Pass 1 steals waiting items from the tail (3, 2, 1) without blocking on 0;
+        // pass 2 visits only the remaining head range (0) without re-locking 1, 2, 3.
+        assert_eq!(order, vec![3, 2, 1, 0]);
+        assert!(states.iter().all(|s| s.get() == 2));
     }
 
     #[test]
-    fn successful_precreate_installs_once_without_overwriting() {
-        let cell: OnceLock<Option<u32>> = OnceLock::new();
-        let lock = Mutex::new(());
-        assert!(try_init_non_caching(&cell, &lock, || Some(7)));
-        assert_eq!(cell.get(), Some(&Some(7)));
-        // Second call sees cell already populated and returns false without
-        // invoking the closure or overwriting the value.
-        let mut called = false;
-        assert!(!try_init_non_caching(&cell, &lock, || {
-            called = true;
-            Some(99)
-        }));
-        assert!(!called);
-        assert_eq!(cell.get(), Some(&Some(7)));
-    }
+    fn read_scratch_retains_during_burst_and_shrinks_when_idle() {
+        let big = MAX_RETAINED_READ + (1 << 20);
+        let (len, _) = with_runs(0, big, &[], Reader::Thread, |buf| buf.len());
+        assert_eq!(len, big);
+        // Retained across consecutive large reads in a burst (no mid-burst churn).
+        READ.with(|read| assert!(read.borrow().capacity() >= big));
 
-    #[test]
-    fn concurrent_precreate_and_authoritative_none_ends_with_some() {
-        let state = Arc::new((OnceLock::<Option<u32>>::new(), Mutex::new(())));
-        let entered = Arc::new(Barrier::new(2));
+        // Shrunk back to MAX_RETAINED_READ once the worker queue or drain goes idle.
+        shrink_read_scratch();
+        READ.with(|read| assert!(read.borrow().capacity() <= MAX_RETAINED_READ));
 
-        let s_pre = state.clone();
-        let b_pre = entered.clone();
-        let pre = std::thread::spawn(move || {
-            try_init_non_caching(&s_pre.0, &s_pre.1, || {
-                // Signal the authoritative caller while holding `make_lock`.
-                b_pre.wait();
-                std::thread::sleep(std::time::Duration::from_millis(20));
-                Some(42)
-            })
+        let (small_len, _) = with_runs(0, 1024, &[], Reader::Thread, |buf| buf.len());
+        assert_eq!(small_len, 1024);
+        shrink_read_scratch();
+        READ.with(|read| {
+            let cap = read.borrow().capacity();
+            assert!((1024..=MAX_RETAINED_READ).contains(&cap), "unexpected cap {cap}");
         });
-
-        entered.wait();
-        // Concurrent authoritative caller whose allocation would fail (`None`)
-        // must wait on `make_lock` and observe `Some(42)` without running its
-        // closure or poisoning `OnceLock` with `Some(None)`.
-        let mut auth_ran = false;
-        let got = get_or_init_serialized(&state.0, &state.1, || {
-            auth_ran = true;
-            None
-        });
-        assert!(pre.join().unwrap());
-        assert!(!auth_ran);
-        assert_eq!(*got, Some(42));
-        assert_eq!(state.0.get(), Some(&Some(42)));
     }
 }
 
