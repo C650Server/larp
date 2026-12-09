@@ -3311,29 +3311,40 @@ fn create() -> windows::core::Result<Host> {
         // the same shot took 830-950 ms a frame against 1,000-1,200 with it
         // off (one run, bandaid). Unset keeps the runtime's work.
         if background_work_off(std::env::var("LARP_D3D12_BACKGROUND").ok().as_deref()) {
-            match device.cast::<ID3D12Device6>() {
-                Ok(device6) => {
-                    let set = device6.SetBackgroundProcessingMode(
-                        D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
-                        D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
-                        None,
-                        None,
-                    );
-                    match set {
-                        Ok(()) => tracing::info!(
-                            "host device: the runtime's background work is off (LARP_D3D12_BACKGROUND=0)"
-                        ),
-                        Err(error) => tracing::warn!(
-                            %error,
-                            "host device: the runtime refused to stop its background work (LARP_D3D12_BACKGROUND=0)"
-                        ),
+            // The runtime answers the call only in Windows' Developer Mode;
+            // every other account is refused with
+            // DXGI_ERROR_SDK_COMPONENT_MISSING (0x887A002D), so the switch is
+            // asked for only when it can be honoured.
+            if !developer_mode() {
+                tracing::info!(
+                    "host device: LARP_D3D12_BACKGROUND=0 asks for the runtime's background work to be off, but Windows \
+                     Developer Mode is off and the runtime refuses the call without it; the background work stays as it is"
+                );
+            } else {
+                match device.cast::<ID3D12Device6>() {
+                    Ok(device6) => {
+                        let set = device6.SetBackgroundProcessingMode(
+                            D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+                            D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
+                            None,
+                            None,
+                        );
+                        match set {
+                            Ok(()) => tracing::info!(
+                                "host device: the runtime's background work is off (LARP_D3D12_BACKGROUND=0)"
+                            ),
+                            Err(error) => tracing::warn!(
+                                %error,
+                                "host device: the runtime refused to stop its background work (LARP_D3D12_BACKGROUND=0)"
+                            ),
+                        }
                     }
+                    Err(error) => tracing::warn!(
+                        %error,
+                        "host device: no ID3D12Device6, the runtime's background work stays as it is \
+                         (LARP_D3D12_BACKGROUND=0)"
+                    ),
                 }
-                Err(error) => tracing::warn!(
-                    %error,
-                    "host device: no ID3D12Device6, the runtime's background work stays as it is \
-                     (LARP_D3D12_BACKGROUND=0)"
-                ),
             }
         }
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
@@ -3438,9 +3449,34 @@ fn background_work_off(value: Option<&str>) -> bool {
     })
 }
 
+/// Whether Windows' Developer Mode is on (`AllowDevelopmentWithoutDevLicense`
+/// under `AppModelUnlock`). The runtime answers
+/// `SetBackgroundProcessingMode` only then, and refuses it with
+/// `DXGI_ERROR_SDK_COMPONENT_MISSING` (0x887A002D) for every other account.
+fn developer_mode() -> bool {
+    developer_mode_from(crate::tdr::dword_at(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock",
+        "AllowDevelopmentWithoutDevLicense",
+    ))
+}
+
+/// The registry value means Developer Mode when it is 1: Windows writes 1
+/// where the setting is on and 0 where it was turned off.
+fn developer_mode_from(value: Option<u32>) -> bool {
+    value == Some(1)
+}
+
 #[cfg(test)]
 mod background_work_tests {
-    use super::background_work_off;
+    use super::{background_work_off, developer_mode_from};
+
+    #[test]
+    fn only_the_registry_value_one_is_developer_mode() {
+        assert!(developer_mode_from(Some(1)));
+        for off in [None, Some(0), Some(2), Some(u32::MAX)] {
+            assert!(!developer_mode_from(off), "{off:?} is not Developer Mode");
+        }
+    }
 
     #[test]
     fn only_zero_or_off_asks_for_the_background_work_to_stop() {
