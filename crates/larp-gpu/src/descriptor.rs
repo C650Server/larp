@@ -308,9 +308,25 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
     }
 }
 
+/// Test-only seam: a caller that gives back dynamic slots of a heap that
+/// does not exist (no device) still counts here, so a test can prove that
+/// [`crate::draw::State::clear`] gives back every slot it holds without a
+/// D3D12 device. Keyed by a magic address no test heap uses.
+#[cfg(test)]
+pub(crate) const RELEASE_DYNAMIC_TEST_KEY: usize = 0xDEAD_BEEF_D15C_A2D5;
+
+/// Calls to [`release_dynamic`] naming [`RELEASE_DYNAMIC_TEST_KEY`] (test).
+#[cfg(test)]
+pub(crate) static RELEASE_DYNAMIC_TEST_CALLS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
+    #[cfg(test)]
+    if heap == RELEASE_DYNAMIC_TEST_KEY {
+        RELEASE_DYNAMIC_TEST_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     if heaps.iter().any(|&(_, _, h)| h == heap)
         // SAFETY: registered heaps are live (removed when dropped).

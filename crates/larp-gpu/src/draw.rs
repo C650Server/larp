@@ -1,4 +1,4 @@
-﻿//! Draws on the host GPU (decision 0007, step 3). A list keeps the state
+//! Draws on the host GPU (decision 0007, step 3). A list keeps the state
 //! the title sets for its draws (pipeline, descriptor heaps, root
 //! arguments, vertex and index buffers, targets); each draw then brings the
 //! host list up to date: the host pipeline and our root signature, the
@@ -2639,6 +2639,11 @@ impl State {
             recycled_clean,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
+            // A list cleared without its submission having run (a reset
+            // before `tables_done`) still holds its dynamic slots: give
+            // them back here. `tables_done` drains the vec first, so a
+            // submitted list's slots are already gone and this is a no-op.
+            crate::descriptor::release_dynamic(heap, first, n);
         }
         *hud_radar_group = 0;
         *pipeline = 0;
@@ -8630,6 +8635,33 @@ mod tests {
         assert!(state.tables_gone);
         state.reset(std::ptr::null());
         assert!(!state.tables_gone);
+    }
+
+    #[test]
+    fn clear_gives_back_every_dynamic_slot_it_holds() {
+        use super::State;
+        use std::sync::atomic::Ordering;
+
+        // Device-free: a magic heap key `release_dynamic` counts without a
+        // heap to find. #4219 emptied this loop, so the slots a list cleared
+        // without its submission having run were never given back; the pool
+        // bled to free=0 and every later draw was dropped.
+        let key = crate::descriptor::RELEASE_DYNAMIC_TEST_KEY;
+        crate::descriptor::RELEASE_DYNAMIC_TEST_CALLS.store(0, Ordering::Relaxed);
+
+        let mut state = Box::<State>::default();
+        state.dynamic.push((key, 10, 1));
+        state.dynamic.push((key, 20, 4));
+        state.dynamic.push((key, 30, 2));
+
+        state.clear_for_recycle();
+
+        assert_eq!(
+            crate::descriptor::RELEASE_DYNAMIC_TEST_CALLS.load(Ordering::Relaxed),
+            3,
+            "clear() must give back every dynamic slot the list still holds"
+        );
+        assert!(state.dynamic.is_empty());
     }
 
     #[test]
