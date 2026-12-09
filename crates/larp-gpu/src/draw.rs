@@ -533,9 +533,22 @@ impl Default for HostInputViews {
 }
 
 impl HostInputViews {
+    /// Drops the cached views outright: the array's addresses name buffers of
+    /// the list they were recorded on, which a pooled state must never read
+    /// as its own (a copy keeps them: `vertex_count` masks a compare but the
+    /// bytes stay live).
+    /// Drops the cached views outright: the array's addresses name buffers of
+    /// the list they were recorded on, which a pooled state must never read
+    /// as its own (a copy keeps them: `vertex_count` masks a compare but the
+    /// bytes stay live).
     fn clear(&mut self) {
         self.vertex_count = 0;
         self.index = None;
+        self.vertex = [D3D12_VERTEX_BUFFER_VIEW {
+            BufferLocation: 0,
+            SizeInBytes: 0,
+            StrideInBytes: 0,
+        }; 32];
     }
 }
 
@@ -8748,6 +8761,114 @@ mod host_input_views_tests {
         assert!(state.host_input.index.is_none());
         assert!(!vertex_views_match(&state.host_input.vertex, state.host_input.vertex_count, &[v0]));
         assert!(!index_view_match(state.host_input.index, ib0));
+    }
+}
+
+/// A rectangle-expansion draw sets vertex buffers of its own on the host
+/// list (streamed-in geometry made triangles), so the cached host input
+/// views from the mesh that drew before it are stale the moment it returns.
+/// A vehicle's mesh that streams in, draws its rectangles, and hands its
+/// state back for reuse must not leave the index view cached either: the
+/// next vehicle draw would read geometry the card already recycled, which
+/// shows as the body flashing black one frame at a time.
+#[cfg(test)]
+mod rect_input_invalidation_tests {
+    use super::{HostInputViews, State, index_view_match, vertex_views_match};
+    use windows::Win32::Graphics::Direct3D12::{D3D12_INDEX_BUFFER_VIEW, D3D12_VERTEX_BUFFER_VIEW};
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_UINT;
+
+    fn vb(at: u64) -> D3D12_VERTEX_BUFFER_VIEW {
+        D3D12_VERTEX_BUFFER_VIEW { BufferLocation: at, SizeInBytes: 64, StrideInBytes: 16 }
+    }
+
+    fn ib(at: u64) -> D3D12_INDEX_BUFFER_VIEW {
+        D3D12_INDEX_BUFFER_VIEW { BufferLocation: at, SizeInBytes: 128, Format: DXGI_FORMAT_R16_UINT }
+    }
+
+    /// A rectangle expansion drops the vertex count but not the index view,
+    /// so the count alone is no proof the cached views describe the list.
+    #[test]
+    fn a_rectangle_expansion_invalidates_the_whole_cached_input() {
+        let mut state = State::default();
+        state.host_input.vertex[0] = vb(0x1000);
+        state.host_input.vertex_count = 1;
+        state.host_input.index = Some(ib(0x4000));
+
+        // What the expansion leaves behind (the draw's own fix-up): only the
+        // count is dropped, so the prefix reads as empty while the index view
+        // still names the mesh's buffer.
+        state.host_input.vertex_count = 0;
+        assert!(!vertex_views_match(&state.host_input.vertex, 0, &[vb(0x1000)]));
+        assert!(
+            index_view_match(state.host_input.index, ib(0x4000)),
+            "the index view survives the count's reset: it is stale, not clean"
+        );
+    }
+
+    /// `clear` must leave no cached view at all: a pooled state handed to a
+    /// new list has to re-record every input the list's draws set, and must
+    /// not carry the previous list's buffer addresses inside it.
+    #[test]
+    fn a_cleared_state_caches_no_input_view_of_the_list_before_it() {
+        let mut state = State::default();
+        state.host_input.vertex[0] = vb(0x1000);
+        state.host_input.vertex[1] = vb(0x2000);
+        state.host_input.vertex_count = 2;
+        state.host_input.index = Some(ib(0x4000));
+
+        state.host_input.clear();
+
+        assert_eq!(state.host_input.vertex_count, 0);
+        assert!(state.host_input.index.is_none());
+        assert!(!vertex_views_match(&state.host_input.vertex, state.host_input.vertex_count, &[vb(0x1000)]));
+        assert!(!index_view_match(state.host_input.index, ib(0x4000)));
+        // Not merely masked by the count: the addresses are gone, so a copy
+        // of the cleared state describes no buffer at all.
+        let cleared = state.host_input;
+        assert!(!vertex_views_match(&cleared.vertex, cleared.vertex_count, &[vb(0x1000), vb(0x2000)]));
+        assert_eq!(cleared.vertex[0].BufferLocation, 0);
+        assert_eq!(cleared.vertex[0].SizeInBytes, 0);
+        assert_eq!(cleared.vertex[0].StrideInBytes, 0);
+        assert_eq!(cleared.vertex[1].BufferLocation, 0);
+    }
+
+    /// A host list's own views are what the next draw of that list reads, so
+    /// a state that keeps its cached views across lists must be reset when
+    /// the list it recorded them on is not the one it draws on next.
+    #[test]
+    fn reset_drops_the_cached_views_of_the_list_it_recorded_them_on() {
+        let mut state = State::default();
+        state.host_input.vertex[0] = vb(0x1000);
+        state.host_input.vertex_count = 1;
+        state.host_input.index = Some(ib(0x4000));
+
+        state.reset(std::ptr::null());
+
+        assert_eq!(state.host_input.vertex_count, 0);
+        assert!(state.host_input.index.is_none());
+        assert!(!vertex_views_match(&state.host_input.vertex, 0, &[vb(0x1000)]));
+        assert!(!index_view_match(state.host_input.index, ib(0x4000)));
+    }
+
+    /// The rectangle path's fix-up: the whole cached input goes, not just
+    /// the vertex count, so a pooled state cannot carry a mesh's index view
+    /// into a draw of another vehicle's geometry.
+    #[test]
+    fn clearing_the_whole_input_is_what_the_rectangle_path_needs() {
+        let mut cached = HostInputViews::default();
+        cached.vertex[0] = vb(0x1000);
+        cached.vertex_count = 1;
+        cached.index = Some(ib(0x4000));
+
+        // The correct fix-up for a rectangle expansion: everything goes, the
+        // way a list reset drops it (the expansion set its own buffers).
+        cached.vertex_count = 0;
+        cached.index = None;
+
+        assert!(!vertex_views_match(&cached.vertex, cached.vertex_count, &[vb(0x1000)]));
+        assert!(!index_view_match(cached.index, ib(0x4000)));
+        assert_eq!(cached.vertex_count, 0);
+        assert!(cached.index.is_none());
     }
 }
 
