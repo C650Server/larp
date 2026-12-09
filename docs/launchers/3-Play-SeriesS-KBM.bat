@@ -47,6 +47,9 @@ set "LARP_KEYBOARD_DRIVING=1"
 set "LARP_VEHICLE_AUTO_CENTER=0"
 set "LARP_DISPLAY_MODE=borderless"
 set "LARP_PRELOAD_THREADS=high"
+rem The card sat ~9 ms a frame idle waiting for the CPU to send it work; the title's
+rem recording threads at HIGHEST close most of that gap (78% -> 91% card busy).
+set "LARP_OPT_RECORD_PRIORITY=1"
 
 echo Starting Larp (Series S, Keyboard + Mouse)...
 echo Game:     %LARP_GAME_DIR%
