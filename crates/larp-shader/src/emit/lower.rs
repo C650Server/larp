@@ -3139,7 +3139,7 @@ impl<'a> Lower<'a> {
                 // (a branch the wave takes together asks the wave)
                 || !x.st.wide.is_empty();
             let mut wave = if x.native.wave64 { 64 } else { 32 };
-            let group = cs.threads.iter().product::<u32>();
+            let group = cs.group_threads();
             let one_wave = group <= wave;
             // A host whose waves are at most 32 lanes (NVIDIA) refuses `WaveSize(64)`. A console
             // wave64 program whose cross-lane code stays inside 32-lane halves – DPP rows,
@@ -4019,7 +4019,7 @@ impl<'a> Lower<'a> {
     fn half_sum(&mut self, x: V) -> Result<V, Why> {
         const WHERE: Why = "a wave sum of 16-bit floats where not every lane runs";
         let threads = self.s.threads.ok_or("a wave sum of 16-bit floats outside compute")?;
-        if threads.iter().product::<u32>() % 64 != 0 {
+        if crate::native::group_threads(&threads) % 64 != 0 {
             return Err("a wave sum of 16-bit floats in a wave that is not full");
         }
         if self.local {
@@ -6412,7 +6412,7 @@ impl<'a> Lower<'a> {
                 need(site);
                 return Err("a branch left out before a meeting where not every lane runs");
             }
-            let group = self.s.threads.map_or(0, |t| t.iter().product::<u32>());
+            let group = self.s.threads.map_or(0, |t| crate::native::group_threads(&t));
             // Each console wave answers for itself (its two host waves' dwords) where its
             // going differs from the group's in nothing another wave meets: it ends there,
             // or the region's meetings are on every way through it ([`Self::settle_left`]).
@@ -6621,7 +6621,7 @@ impl<'a> Lower<'a> {
         // meeting of the region (its own included) lies on every way through it and in
         // none of its loops, so a console wave gone there, walking the region inert by the
         // ways of its own registers, meets the group as often as one that is not.
-        let group = self.s.threads.map_or(0, |t| t.iter().product::<u32>());
+        let group = self.s.threads.map_or(0, |t| crate::native::group_threads(&t));
         let own: Vec<usize> = (0..self.left.len())
             .filter(|&k| {
                 let site = self.left[k].block;
@@ -9994,7 +9994,7 @@ impl<'a> Lower<'a> {
         // never enter it, as [`super::widen`] says)
         let wave = if self.x.native.wave64 { 64 } else { 32 };
         let whole = self.whole_blocks();
-        let widenable = matches!(self.x.native.io, StageIo::Cs(cs) if cs.threads.iter().product::<u32>() <= wave)
+        let widenable = matches!(self.x.native.io, StageIo::Cs(cs) if cs.group_threads() <= wave)
             && !(self.x.native.wave64 && host_uses_wave32())
             && !LANE_PAIRS.get()
             && !LOCAL_WAVES.get()

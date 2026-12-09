@@ -1085,7 +1085,7 @@ fn widen_with(
     match native.io {
         // (a program whose waves are the host's meets no one: no barrier, any group)
         crate::native::StageIo::Cs(_) if !(native.wave64 && host_uses_wave32()) => {}
-        crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
+        crate::native::StageIo::Cs(cs) if cs.group_threads() == 64 => {}
         _ => return Err(NOT),
     }
     let mut wide: std::collections::HashSet<usize> = initial_wide.into_iter().collect();
