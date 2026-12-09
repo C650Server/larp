@@ -3303,11 +3303,43 @@ fn create() -> windows::core::Result<Host> {
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
         // The runtime's background work (the driver compiling shaders again
-        // on the "D3D Background Thread"s, for minutes after pipelines were
-        // made or loaded) is left as it is: while those threads ran, the
-        // same shot took 1,000-1,200 ms a frame, and 830-950 ms from the
-        // moment they stopped (one run), but whether
-        // the card is slower with the shaders it then keeps is not known.
+        // on the "D3D Background Thread"s, and memory defragmentation, for
+        // minutes after pipelines were made or loaded) is left as it is
+        // unless `LARP_D3D12_BACKGROUND=0` asks for it to be off. Those
+        // threads take 30 to 150 ms of processor time a frame in bursts, out
+        // of the cores the title's threads and ours run on; with the switch
+        // the same shot took 830-950 ms a frame against 1,000-1,200 with it
+        // off (one run, bandaid). Unset keeps the runtime's work.
+        if background_work_off(std::env::var("LARP_D3D12_BACKGROUND").ok().as_deref()) {
+            match device.cast::<ID3D12Device6>() {
+                Ok(device6) => {
+                    // SAFETY: the device outlives the call; no event or
+                    // measurement answer is asked for.
+                    let set = unsafe {
+                        device6.SetBackgroundProcessingMode(
+                            D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+                            D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
+                            None,
+                            None,
+                        )
+                    };
+                    match set {
+                        Ok(()) => tracing::info!(
+                            "host device: the runtime's background work is off (LARP_D3D12_BACKGROUND=0)"
+                        ),
+                        Err(error) => tracing::warn!(
+                            %error,
+                            "host device: the runtime refused to stop its background work (LARP_D3D12_BACKGROUND=0)"
+                        ),
+                    }
+                }
+                Err(error) => tracing::warn!(
+                    %error,
+                    "host device: no ID3D12Device6, the runtime's background work stays as it is \
+                     (LARP_D3D12_BACKGROUND=0)"
+                ),
+            }
+        }
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
@@ -3396,6 +3428,32 @@ fn create() -> windows::core::Result<Host> {
             pix_queue_events: [Mutex::default(), Mutex::default()],
             adapter,
         })
+    }
+}
+
+/// Whether `LARP_D3D12_BACKGROUND` asks for the runtime's background work to
+/// be off: `0` (or `off`) does; unset, `1` and anything else leave it on, as
+/// the runtime makes it. Trimmed first: `set "LARP_D3D12_BACKGROUND=0 "` in a
+/// `.cmd` keeps the space.
+fn background_work_off(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let v = v.trim();
+        v == "0" || v.eq_ignore_ascii_case("off")
+    })
+}
+
+#[cfg(test)]
+mod background_work_tests {
+    use super::background_work_off;
+
+    #[test]
+    fn only_zero_or_off_asks_for_the_background_work_to_stop() {
+        for on in [None, Some(""), Some("1"), Some("on"), Some("yes"), Some("0.0")] {
+            assert!(!background_work_off(on), "{on:?} must leave it on");
+        }
+        for off in ["0", "off", "OFF", " 0", "0 ", " off\r\n"] {
+            assert!(background_work_off(Some(off)), "{off:?} must stop it");
+        }
     }
 }
 

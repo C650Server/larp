@@ -50,6 +50,9 @@ set "LARP_PRELOAD_THREADS=high"
 rem The card sat ~9 ms a frame idle waiting for the CPU to send it work; the title's
 rem recording threads at HIGHEST close most of that gap (78% -> 91% card busy).
 set "LARP_OPT_RECORD_PRIORITY=1"
+rem The runtime's own background shader and defrag threads take 30-150 ms of
+rem processor time a frame in bursts, out of the title's and the layer's cores.
+set "LARP_D3D12_BACKGROUND=0"
 
 echo Starting Larp (Series X, Keyboard + Mouse)...
 echo Game:     %LARP_GAME_DIR%
