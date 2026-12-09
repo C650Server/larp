@@ -45,7 +45,7 @@ processor-bound with the card waiting for lists.
 
 | # | Reference change | Where | Risk | Expected | Verdict |
 | --- | --- | --- | --- | --- | --- |
-| 1 | `LARP_INPLACE=1`: cache write-backs and transient releases are copied by the card from the title's memory where it lies, no processor copy and no upload memory | `inplace.rs` (531) + `heapfeed.rs` hooks + `xmem.rs` section hooks | medium-high | Its own note: the upload copy is ~14 ms/frame of title-thread time in a heavy scene | **Port attempt**, gated by `LARP_INPLACE` |
+| 1 | `LARP_INPLACE=1`: cache write-backs and transient releases are copied by the card from the title's memory where it lies, no processor copy and no upload memory | `inplace.rs` (531) + `heapfeed.rs` hooks + `xmem.rs` section hooks | medium-high | Its own note: the upload copy is ~14 ms/frame of title-thread time in a heavy scene | **Abort**, see below |
 | 2 | `LARP_D3D12_BACKGROUND=0`: the runtime's background shader/defrag threads are off | one call in `host.rs` | low | 30-150 ms of processor a frame in bursts, on other threads competing with the frame | **Port first** |
 | 3 | `LARP_ARENA_KEEP=<MB>`: given-back arena pages stay committed instead of decommit + fresh commit | `pager.rs` | low-medium | fewer `VirtualFree`/commit round trips while streaming | **Port**, 256 MB |
 | 4 | Audio: `LARP_OPUS=lib`, decoders reused, `LARP_APU_AHEAD`, `LARP_DSP_AHEAD`, `LARP_AUDIO_MIX_UNLOCK` | `larp-formats`, `larp-hle` | medium | decode + mix off the title's frame thread | **Port audio-side only if INPLACE lands** |
@@ -60,6 +60,33 @@ processor-bound with the card waiting for lists.
 | 13 | `LARP_WEATHER_FIX`, vibrance postfx, DLSS-RR | ported modules | low-medium | visuals / stability, not CPU | Separate visual PRs |
 | 14 | `LARP_CARD_MARKS=lists`, shards, `HELD_LATELY`, `REGIONS_FAST`, `SPIN_YIELD`, `HOT_COUNTERS`, `DSTORAGE_SCRATCH` | — | — | the reference measured these as no gain | Skip; the fork also takes card timestamps only when profiling |
 
+## Evaluated and dropped: `LARP_INPLACE`
+
+The contained part, `inplace.rs`, ports cleanly: its `open`/`place`/`windows_of`,
+the per-window placed-resource cache and `sources` are pure D3D12 and title
+address arithmetic. The two integrations it needs are what stopped it here:
+
+- **Views.** The reference asks `titleviews::runs` for a range's runs of
+  (section, offset, address, bytes). This fork's `titleviews` has no such
+  query: it exposes `shown`, `aliases_of_range` and the view recording, so
+  `runs` would have to be written against the fork's `Views` and its
+  `SHOWN` seqlock, and every miss would silently fall back to a copy.
+- **Queue and retirement.** The reference's `Queued` carries an `inplace`
+  flag, and its retirement keeps the section alive until the copy has run.
+  This fork's `Queued` is coalescing (`pieces`, `trim_queued`, arena gaps,
+  `Staging::taken`) and has no such flag; `arena: None` is supported, but
+  retirement of a placed buffer that outlives a section has no path today.
+- **Section lifetime.** The reference hooks `xmem`'s `SEC_COMMIT` section
+  creation and teardown. This fork's `xmem` maps placeholders and pool
+  sections (`SEC_RESERVE`) through a different `Slice`/`Physical` model;
+  a placed resource left pointing at a freed section is a device removal,
+  the one failure class this stack exists to avoid.
+
+Expected gain is one number from the reference: ~14 ms/frame of title-thread
+time in a heavy scene, on frames that measure several hundred ms while
+streaming. That is not worth rewriting the feed's retirement and the section
+lifetime model, so the port is dropped rather than attempted.
+
 ## Porting rules for this fork
 
 - Default in code stays unchanged; the launchers turn a port on with a
@@ -72,8 +99,7 @@ processor-bound with the card waiting for lists.
 
 ## Order
 
-1. `LARP_D3D12_BACKGROUND=0` (launcher-gated, low risk).
-2. `LARP_ARENA_KEEP=256` (launcher-gated, low risk).
-3. `LARP_INPLACE=1` (contained to `inplace.rs` + the two hook sites; abort if
-   the fork's section lifetime cannot be held safely).
-4. Audio and storage work only if 1-3 measure clean.
+1. `LARP_D3D12_BACKGROUND=0` (launcher-gated, low risk). **Done, #18.**
+2. `LARP_ARENA_KEEP=256` (launcher-gated, low risk). **Done, #19.**
+3. `LARP_INPLACE=1`. **Dropped**, see above.
+4. Audio and storage work only if 1-2 measure clean; neither is in this round.
