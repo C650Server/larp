@@ -50,6 +50,9 @@ set "LARP_OPT_RECORD_PRIORITY=1"
 rem The runtime's own background shader and defrag threads take 30-150 ms of
 rem processor time a frame in bursts, out of the title's and the layer's cores.
 set "LARP_D3D12_BACKGROUND=0"
+rem Given-back arena pages stay committed (256 MB), so streaming does not pay a
+rem decommit and a fresh commit at every block handed out again.
+set "LARP_ARENA_KEEP=256"
 
 echo Starting Larp (Series S, Xbox Gamepad)...
 echo Game:     %LARP_GAME_DIR%
