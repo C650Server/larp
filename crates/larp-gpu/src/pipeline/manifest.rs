@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 21] = [
+const RUNTIME_ONLY: [&str; 26] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -76,6 +76,21 @@ const RUNTIME_ONLY: [&str; 21] = [
     // pipeline's description, so live A/B of either keeps the manifest.
     "LARP_DSP_REVERB",
     "LARP_SUBRENDER_WORKERS",
+    // The input mapping and button prompts, and the mouse and driving knobs
+    // with them: the play launchers set different values of the first four
+    // (mnk/pad, keys/xbox/playstation) and of the last two between them, and
+    // all of them are read in `larp_hle`'s input module (`gameinput`) or in
+    // the host's window - none reaches a pipeline's description or a
+    // translation's settings. Leaving them in the identity threw the warm
+    // manifest away every time a run switched between launchers (say
+    // keyboard/mouse to a pad), and the whole description of 2,365 drawn
+    // pipelines was then made again: a minute or more of worker time, on
+    // every change of controller.
+    "LARP_CONTROLS",
+    "LARP_PROMPTS",
+    "LARP_MOUSE_CAMERA",
+    "LARP_KEYBOARD_DRIVING",
+    "LARP_VEHICLE_AUTO_CENTER",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -669,7 +684,8 @@ mod tests {
             "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
             "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "LARP_DSP_REVERB",
-            "LARP_SUBRENDER_WORKERS", "larp_log", "PATH", "LARPX",
+            "LARP_SUBRENDER_WORKERS", "larp_log", "PATH", "LARPX", "LARP_CONTROLS", "LARP_PROMPTS",
+            "LARP_MOUSE_CAMERA", "LARP_KEYBOARD_DRIVING", "LARP_VEHICLE_AUTO_CENTER",
             "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
@@ -686,6 +702,15 @@ mod tests {
             ("LARP_TRACY_WAIT", "10"),
             ("LARP_DSP_REVERB", "0"),
             ("LARP_SUBRENDER_WORKERS", "6"),
+            // The play launchers' values, as they differ between them.
+            ("LARP_CONTROLS", "mnk"),
+            ("LARP_CONTROLS", "pad"),
+            ("LARP_PROMPTS", "keys"),
+            ("LARP_PROMPTS", "xbox"),
+            ("LARP_PROMPTS", "playstation"),
+            ("LARP_MOUSE_CAMERA", "direct"),
+            ("LARP_KEYBOARD_DRIVING", "1"),
+            ("LARP_VEHICLE_AUTO_CENTER", "0"),
         ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
