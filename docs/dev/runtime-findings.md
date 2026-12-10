@@ -127,15 +127,47 @@ game looks, so it stays on the list.
    does about the same thing (`D:\Games\repos\bandaid`), and `bandaid-port-matrix.md`
    carries why a port is taken, deferred or dropped.
 
+## An outside tester's 44-minute run (perf-stack/21052c57)
+
+Series X, 2560x1440, DLSS Quality, frame generation 2x, `stream_budget 4000`,
+warm cache, RTX 4060 Ti 16 GB in a QEMU/KVM VM. Their summary: smooth the whole
+session, stutter and lower FPS in the crowded city (about 18 fps base), no
+artifacts. From their log, verified with `analyze-log.ps1`:
+
+| Their claim | The log |
+|---|---|
+| 0 errors | **5 `ERROR` lines**: four `regions: an ask through a window of title memory outside buffers reads part of a buffer the GPU owns` and one `regions: title memory read inside a buffer the GPU owns` - both the stale-GPU-memory class upstream #5071 fixes. Landed here as #30. |
+| base fps median 20.7, p5 18.0, p95 29.3, card ~100% busy, CPU ~7 ms | matches: the last 12 samples average 30 fps / 33.3 ms with 8,219 draws and 75% card busy (a frame-capped section) |
+| 2 hitches (1.45 s, 270 ms), up to 19,608 refusals / 14 GB a minute where the stream budget was full | the log's own warning: `pipelines: Windows commit headroom below 4 GiB; trimming cold graphics PSOs via LRU` at 00:57:59, i.e. the machine's commit charge, not the layer |
+| VRAM 8.4 -> 11.5 GB of ~14.4 GB | card memory 1,022 -> 7,954 MB of an 11,175 MB budget in the log's count; `object_detail_distance` and the tester's `stream_budget 4000` are the levers they control |
+| 3x `indirect execution: dropped` | the same three signatures as ours (strides 12, 20 and 16), once each, mesh dispatch and two draws |
+| `LARP_OPT_RECORD_PRIORITY mode=0` | their log says it, so their runs did **not** have the recording threads raised - worth asking which launcher they used |
+
+Two things this run settles:
+
+- **The `title slots past 606782 read a null slot` warning is benign.**
+  Upstream dissected it (#2085): `end=606782` is `title_end(1_000_000)`
+  minus the host's own regions, the same constant on every capped host, and it
+  appears on RTX 4080s that render the phone fine. Our issue 3 above is closed
+  as a non-issue.
+- **The stale-GPU-memory errors are a real bug with an upstream fix**, and the
+  tester's log had them while reporting none. Ported as #30.
+
 ## Open questions for the next sessions
 
 - Does the audio warning follow the machine (another playback device) or the
   build? Reproduce with the diag build and, if it repeats, check what device
-  the title asks for.
-- What are the three dropped indirect signatures? The diag run answers it.
-- Is 606,782 the right title view-heap boundary, or is the layer short-changing
-  the title by ~640k slots?
+  the title asks for. (A run with the diag build logged no audio warning at
+  all, and the user hears sound, so this looks like a shutdown-time message.)
+- What are the three dropped indirect signatures? The diag build now records
+  the roots of a dropped indirect dispatch (#27).
+- Is 606,782 the right title view-heap boundary? Closed above: upstream says
+  the warning is a constant of the host's view-heap layout, not a measurement
+  of the title, and it appears on machines where the phone renders fine.
 - Card-bound at 30-40 fps: the lever left is draws per frame, so the next port
   candidate is not a CPU-work cut. Bandaid's answer to draw count is
   `LARP_HOST_DEDUPE`/`LARP_TRIM` (matrix rows 8 and 14), which the matrix
   already defers as "measure first".
+- The tester's crowded-city stutter tracks their `stream_budget 4000` and the
+  machine's commit charge, both outside the layer; ask them for a run with the
+  budget raised before treating it as a layer issue.
