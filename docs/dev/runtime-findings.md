@@ -197,6 +197,51 @@ correlation is weak; the DRED run is what settles it. Nothing in this log says
 the layer sent a command it should not have, and until the DRED breadcrumbs
 name one, it stays an open question rather than a diagnosed bug.
 
+## The three dropped indirect signatures: what the logs do and do not say
+
+Every run on every machine we have logs for - the two local runs, the tester's
+44-minute Series X session, the 51-minute RX 7900 GRE session and the RX 6700
+XT run that ended in a device removal - drops the same three signatures, once
+each per session:
+
+| Kind | Stride | Layout seen (varies) |
+|---|---|---|
+| mesh dispatch (10) | 12 | `[[10, 0, 4220872367, 32764]]`, `[[10, 0, 3792594607, 32765]]`, `[[10, 0, 2173265583, 32766]]` |
+| indexed draw (1) | 20 | `[[1, 32764, 4171262116, 32764]]`, `[[1, 32765, 3742984356, 32765]]` |
+| draw (0) | 16 | `[[0, 32765, 8, 0]]`, `[[0, 32764, 8, 0]]` - always `8, 0` |
+| dispatch (2) | 12 | `[[2, 13, 0, 0]]` - only in the run that ended in a device removal |
+
+Four things the logs settle, and one they do not:
+
+1. **It is not the pipeline queue.** At every drop, the frame lines either side
+   report `0 pipelines being made` (checked in all four logs, at each of the
+   nine drops). So the drop is not "the host pipeline is not made yet", which
+   was the obvious guess.
+2. **The argument descriptions are the title's, and their trailing dwords are
+   uninitialized.** `signature::layout` hands back what `CreateCommandSignature`
+   was given: the argument's type first, then up to three more dwords. The three
+   dropped signatures carry `32764`-`32767` (`0x7FFC`-`0x7FFF`) in one of those
+   dwords on every machine, and a 32-bit value that differs on every run
+   (`4220872367`, `3792594607`, `2173265583`) - the shape of memory nobody
+   wrote. The draw signature's dwords are always `8, 0`, which is at least
+   stable.
+3. **One of the three is a documented shortcut.** The draw signature (kind 0)
+   with the title's rectangle topology is exactly the case the code says it
+   does not draw: "in a pipeline without that [geometry] stage, a rectangle
+   with no per-vertex inputs is drawn as its first triangle, and one with
+   vertex buffers is not drawn" (`draw.rs`, `execute_indirect`). So that one is
+   a known limitation, not a bug.
+4. **They cluster at world events, not at random.** In the RX 7900 GRE's
+   51-minute run all three fall in a 170 ms window; in the RX 6700 XT run all
+   three (plus a fourth) fall in the second before the device removal; in our
+   own runs they sit at world entry and again minutes in.
+5. **What is still unknown is which of the remaining reasons fires** - a
+   pipeline kind mismatch (`matches_kind`: a mesh dispatch needs a mesh
+   pipeline bound), or a skipped/builder pipeline. A release build records only
+   "dropped"; the diagnostics build records the reason and the pipeline's
+   shader hashes, and that is PR #27, already in `main` and in
+   `perf-stack/99571734`. **So the ask is one diag-build run**, not a guess.
+
 ## Open questions for the next sessions
 
 - **The AMD device removal** (above): re-run with `LARP_D3D12_DRED=1` and
@@ -214,6 +259,11 @@ name one, it stays an open question rather than a diagnosed bug.
 - Is 606,782 the right title view-heap boundary? Closed above: upstream says
   the warning is a constant of the host's view-heap layout, not a measurement
   of the title, and it appears on machines where the phone renders fine.
+- **The three dropped indirect signatures**: which reason fires - kind
+  mismatch, or skipped/builder - is recorded by a diagnostics build since #27.
+  One diag-build run answers it. Two of the three are already explained
+  (uninitialized argument descriptions, and the rectangle shortcut); do not
+  spend more time guessing.
 - Card-bound at 30-40 fps: the lever left is draws per frame, so the next port
   candidate is not a CPU-work cut. Bandaid's answer to draw count is
   `LARP_HOST_DEDUPE`/`LARP_TRIM` (matrix rows 8 and 14), which the matrix
