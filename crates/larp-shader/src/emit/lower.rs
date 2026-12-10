@@ -2840,7 +2840,42 @@ pub fn host_uses_wave32() -> bool {
     if let Some(wave32) = TEST_HOST_WAVE32.get() {
         return wave32;
     }
+    if FORCED_WAVE32.with(|f| f.get()) {
+        return true;
+    }
     HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
+}
+
+thread_local! {
+    /// See [`with_forced_wave32`]: lowering on this thread uses the forms for a host
+    /// of 32-lane waves, whatever the host's own widest waves are.
+    static FORCED_WAVE32: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the host runs waves of 64 lanes as its widest, and so (AMD RDNA) waves of 32
+/// too: a program may then also be translated with the forms for 32 lanes
+/// ([`with_forced_wave32`]).
+pub(super) fn host_runs_wave64() -> bool {
+    HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 64
+}
+
+/// Runs `f` (one program's translation) with the forms for a host of 32-lane waves, on a
+/// host whose widest waves are 64 lanes: for a program that does not translate for 64
+/// lanes. What it makes declares its wave size (`WaveSize(32)`, or 64 where it still needs
+/// them), which such a host takes either way. (Upstream larpcity/larp `750aabb`, for
+/// #3064's sibling #39: four compute programs - 16-bit wave sums under a per-lane branch,
+/// lane masks read as data - were refused on such hosts and their draws dropped.)
+pub(super) fn with_forced_wave32<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FORCED_WAVE32.with(|forced| forced.set(self.0));
+        }
+    }
+    let restore = Restore(FORCED_WAVE32.with(|forced| forced.replace(true)));
+    let r = f();
+    drop(restore);
+    r
 }
 
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
