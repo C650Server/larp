@@ -121,7 +121,7 @@ game looks, so it stays on the list.
 2. I run `analyze-log.ps1 -Newest 1` on the log it wrote, plus the targeted
    greps the issue needs, and answer with: what the run did, what changed, and
    what to try next.
-3. Anything that looks like a fix becomes one small PR against `Yahiake/larp`
+3. Anything that looks like a fix becomes one small PR against `Yahiake/larpicity`
    with the log line as evidence, one change per PR so history stays clean.
 4. Bandaid stays the reference: when a fix is proposed we check what its tree
    does about the same thing (`D:\Games\repos\bandaid`), and `bandaid-port-matrix.md`
