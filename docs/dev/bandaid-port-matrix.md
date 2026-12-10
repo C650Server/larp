@@ -103,3 +103,32 @@ lifetime model, so the port is dropped rather than attempted.
 2. `LARP_ARENA_KEEP=256` (launcher-gated, low risk). **Done, #19.**
 3. `LARP_INPLACE=1`. **Dropped**, see above.
 4. Audio and storage work only if 1-2 measure clean; neither is in this round.
+
+## What came from upstream instead, and why
+
+Ports are not only from the reference tree: upstream `larpcity/larp` has moved
+on since the reference snapshot, and its own fixes are the better source when
+they exist. Landed here, each cherry-picked by hand (no merge base), one PR
+each, tests then a play test then a release:
+
+| Upstream | What | Landed |
+|---|---|---|
+| `750aabb` (#39) | translate the compute programs a 64-lane host refused | **#32** - four programs and their draws were being dropped on AMD |
+| #5071 (#3064) | skip untouched heap-pass slots over GPU-owned memory | **#30** - the `regions` stale-read errors a tester's log carried |
+| #3043 | the bind path's COM calls, clones and heap traffic | **#28** |
+| #3395 | name the roots of a dropped indirect dispatch | **#27** - diagnostics only |
+| #2228 | say which pads larp reads when SDL is absent | **#26** |
+
+## Deferred, with the reason
+
+Nothing below is "maybe later" hand-waving: each was opened, read against this
+fork's tree and its measured workload, and stopped for a stated reason.
+
+| Candidate | Why deferred |
+|---|---|
+| Upstream #2634 (alias-pool eviction on renderer reset, +867/-71 over 7 files) | It sits on a `poolheap` this fork does not have: upstream's module now carries placement ids, superseded heaps and a stale-before timer, and ours is 12 functions of placement lookup. Porting it means porting that redesign first. Upstream's own measurement is on 8 GB cards (VRAM settling, FPS back from 8-9 to 25-28); every machine reporting here is 12-16 GB, and no log of ours shows the leak. Revisit with an 8 GB log. |
+| Upstream #3462 (pooled list buffers, free-listed slabs, +1492/-473 over 9 files) | An allocator rewrite of the recording path, and the measured frame here is card-bound with 3-7 ms of processor time in it: the CPU side it cuts is not what bounds us. A card-bound frame needs fewer draws, which is #5071's and #32's class of fix, not less allocation. |
+| `LARP_INFLATE=libdeflate`, `LARP_BCPACK_AVX2` (reference rows 5) | libdeflate is a vendored third-party C tree plus a `build.rs` that compiles it - a build-system dependency for a path our logs show as a few ms a frame, on a frame that is card-bound. Byte-identical output makes it verifiable, but the benefit here is not measurable. |
+| `LARP_HEAP_AHEAD`, `LARP_HEAP_LOOKS=lean`, `LARP_MADE_YIELD` (reference row 7) | The heap pass is our once-a-frame scan, and moving it off the submitting thread is a real cut - of the 3-7 ms of processor time we already have. Not the bottleneck. |
+| `LARP_CULL_FIRST` (upstream #4772) | Fidelity switch with no symptom in any log we have: nothing is dropped for a skipped culling pipeline here. |
+| Upstream #716 (split oversized indirect dispatches in four, not two) | Above 1440p render size. Our runs are 1080p, the tester's 2560x1440. Needs upstream's `crate::indirect`, which this fork does not have. |
