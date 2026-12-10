@@ -286,6 +286,51 @@ the warm manifest is used (57,164 pipelines become a few hundred); (3) if it
 still crashes, rename `bin\shader-replace` away for one run, which separates
 their replacements from the title's own shaders.
 
+## The 20.7-second gap, and what it was (a tester's RTX 4080 SUPER review)
+
+`perf-stack/7a593d48`, Series X 1080p, cap 60, Streamline 3x, three sessions.
+The clearest stall report we have had:
+
+```text
+stall: no frame begun for 20 s (frame 11812); the submitting thread is between
+submissions (of 0 lists) for 20123 ms
+  ... dstorage 2 last held the guard lock, 9.6 s earlier
+```
+
+The submitting thread was idle *between* submissions - not itself at a lock. A
+DirectStorage thread had held the guards' lock (`crate::watch`'s, taken by
+`watch::writing` to open guard blocks for our write into title memory), and
+that starves the title's frame threads, so no frames ever reached the
+submitter. Not shaders: `shader_cache_misses=0`, `created_without_blob=0`, 0
+pipelines being made. One session, not repeated, on a cold 46 GB decoded store
+with 3,669 placed-copy fallbacks in that session.
+
+The report named the last taker of the lock, but the stall ended before the
+*second* report, and only the second dumped every thread's stack. #40 dumps them
+at the first report too, so the next one names the waiter's own stack as well as
+the lock's last taker.
+
+**The ask for that tester, one run:** keep the same build, and if a gap of 20 s
+happens again, the log will now carry every thread's stack at the first report.
+`LARP_STALL_S=5` lowers the threshold to 5 s if they want to catch a 2 s-class
+gap as well.
+
+### What the same review settles about this round
+
+- **#30 works, and its limit is known.** Their own table: the
+  "window reads part of a GPU buffer" errors went from 14 and 6 per session on
+  `99571734` to **0** on both `7a593d48` sessions. The "read inside a GPU
+  buffer" line persists at one per session - that one is a *counted* diagnostic
+  (`copy_mapped` reports it and still performs the copy, by upstream's design),
+  not a dropped fault.
+- **#35 works and is not the stall.** It took 4096 MB and 1024 MB views out of
+  the working set (13390 -> 11283 MB, then 12995 -> 12104 MB), minutes away
+  from the 20 s gap.
+- **#38 correctly did not trim their store**: 46.1 GB of a 256 GB cap with the
+  drive still roomy, which is the case #38 is meant to leave alone.
+- **No perf regression**, and none was claimed: city median 36.6-37.3 fps on
+  both builds, card 96-98%, prepare ~4 ms. These were correctness fixes.
+
 ## Open questions for the next sessions
 
 - **The AMD device removal** (above): re-run with `LARP_D3D12_DRED=1` and
