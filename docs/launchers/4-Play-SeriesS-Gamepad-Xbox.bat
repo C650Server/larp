@@ -50,6 +50,10 @@ set "LARP_OPT_RECORD_PRIORITY=1"
 rem Given-back arena pages stay committed (256 MB), so streaming does not pay a
 rem decommit and a fresh commit at every block handed out again.
 set "LARP_ARENA_KEEP=256"
+rem The driver maps its whole DXCache of compiled shaders into the process and leaves what it
+rem read in the working set: taking those views out once leaves the memory counted as
+rem available instead of paging the layer's own pages out under commit pressure.
+set "LARP_DRIVER_CACHE_TRIM=1"
 
 echo Starting Larp (Series S, Xbox Gamepad)...
 echo Game:     %LARP_GAME_DIR%
