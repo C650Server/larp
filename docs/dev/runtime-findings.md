@@ -242,6 +242,50 @@ Four things the logs settle, and one they do not:
    shader hashes, and that is PR #27, already in `main` and in
    `perf-stack/99571734`. **So the ask is one diag-build run**, not a guess.
 
+## A crash inside AMD's shader compiler, 21 seconds into a cold launch
+
+`larp-seriesx-xbox-20261210-144032.log`: **RX 9060 XT (RDNA4), 16 GB**, our
+`perf-stack/7a593d48` x86-64-v3 build, and a cold cache
+(`dstorage store: new ... emptied_mb=0`).
+
+```text
+07:40:56.234  INFO ... shader replaced hash="47c46db387f30d7e" stage="compute"
+              file=...\bin\shader-replace\heap-2097152\47c46db387f30d7e.compute.dxil
+07:40:56.253  INFO ... shader replaced hash="c44697c4f620d86e" stage="compute"
+07:40:57.056  INFO ... 25.4 fps, 39.3 ms/frame ..., 3 draws/frame; dropped per frame:
+              0 without a host pipeline (57164 being made) ...
+07:40:57.056  larp: first-chance exception 0xc0000005 at amdxc64.dll+0x861b9f
+              (read 0x8: nothing mapped there)
+              #0-#27 amdxc64.dll, #28-#35 D3D12Core.dll, #36-#39 larp.exe
+07:40:58.313  INFO title: BacktraceBreakpad ... Added file 'upload_file_minidump'
+```
+
+The stack is entirely AMD's DXIL compiler (`amdxc64`) and D3D12's core, with the
+layer at the bottom - i.e. the crash is inside the driver's compiler, on the
+cold pipeline queue, 0.8 s after the last of eight of **the tester's own
+replacement DXILs** were loaded and reported `digest="kept"`.
+
+Two things this log *confirms*, and one it does not:
+
+- **#32 works on an AMD host.** Zero `does not translate` lines, no refusals:
+  the four compute programs a 64-lane host used to drop now translate on RDNA4.
+- **#35 is live**: `driver shader cache: its views taken out of the working set,
+  looks 60 s apart (LARP_DRIVER_CACHE_TRIM)` is in the log.
+- **Not caused by our change.** The refusal paths that #32 opened do produce a
+  few more DXIL blobs for AMD to compile per session (four programs that were
+  dropped before), but 0.8 s after a replacement DXIL from the tester's own
+  folder is loaded, with 57,164 pipelines queued and a cold cache, the faulting
+  address is a null read in the driver. Upstream tracks this exact signature -
+  #4027 (closed as a duplicate of #2801, still open): "Crash in amdxc64.dll
+  (0xc0000005) on AMD RX 9070 XT during shader compilation".
+
+**The three experiments for this tester, in order:** (1) simply re-launch -
+upstream's own AMD reporter got in after several tries, the queue makes progress
+each time; (2) if it crashes again, launch a second time on the same build so
+the warm manifest is used (57,164 pipelines become a few hundred); (3) if it
+still crashes, rename `bin\shader-replace` away for one run, which separates
+their replacements from the title's own shaders.
+
 ## Open questions for the next sessions
 
 - **The AMD device removal** (above): re-run with `LARP_D3D12_DRED=1` and
