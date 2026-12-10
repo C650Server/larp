@@ -1927,6 +1927,13 @@ struct Picks {
     spans: crate::host::FastMap<usize, Span>,
     /// The slots whose view reads a copy.
     views: u32,
+    /// Slots left out of a pass because they were not written since the last
+    /// one and their watched range now lies over a buffer the GPU owns with
+    /// no registered buffer covering it (upstream `larp-gpu` `draw.rs`,
+    /// #5071, for #3064): mirroring them would make a stale window of title
+    /// memory over memory the card holds. Outside `slots`, so the skip
+    /// outlives the entry a full pass drops.
+    stale_taken_skipped: std::collections::HashSet<u32>,
 }
 
 /// The views of [`Picks`]' slots that read one host copy: where they begin
@@ -1936,6 +1943,152 @@ struct Span {
     shadow: std::sync::Arc<crate::shadow::Shadow>,
     from: std::collections::BTreeMap<u64, u32>,
     to: std::collections::BTreeMap<u64, u32>,
+}
+
+/// Whether a heap-pass slot was not written since the last pass, its watched
+/// range `[watch.0, watch.1)` now lies over a buffer the GPU owns - a newly
+/// sized UAV buffer after a renderer reset, say (#3064) - and no registered
+/// buffer covers that range. Such a slot is left out of the pass: mirroring it
+/// would make a stale 4 MiB window of title memory over memory the card holds,
+/// which is what the `regions` errors report (upstream `larp-gpu` `draw.rs`,
+/// #5071). A slot the title writes again mirrors normally.
+fn should_skip_stale_taken_slot(
+    was_written: bool,
+    watch: (u64, u64),
+    touches_taken: impl FnOnce() -> bool,
+    has_registered: impl FnOnce() -> bool,
+) -> bool {
+    if was_written || watch.1 <= watch.0 {
+        return false;
+    }
+    touches_taken() && !has_registered()
+}
+
+/// Evaluates the stale-taken skip of the slot `index` and remembers it in
+/// `skipped`, so a slot the pass drops from `picks.slots` stays skipped until
+/// the title writes it again.
+fn resolve_stale_taken_skip(
+    skipped: &mut std::collections::HashSet<u32>,
+    index: u32,
+    was_written: bool,
+    prev_watch: Option<(u64, u64)>,
+    touches_taken: impl FnOnce(u64, u64) -> bool,
+    has_registered: impl FnOnce(u64, u64) -> bool,
+) -> bool {
+    if was_written {
+        skipped.remove(&index);
+        return false;
+    }
+    if skipped.contains(&index) {
+        return true;
+    }
+    let Some(watch) = prev_watch else {
+        return false;
+    };
+    if should_skip_stale_taken_slot(
+        false,
+        watch,
+        || touches_taken(watch.0, watch.1),
+        || has_registered(watch.0, watch.1),
+    ) {
+        skipped.insert(index);
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(test)]
+mod stale_taken_slot_tests {
+    use super::{resolve_stale_taken_skip, should_skip_stale_taken_slot};
+    use std::collections::HashSet;
+
+    #[test]
+    fn skips_untouched_slot_overlapping_taken_without_registered_buffer() {
+        assert!(should_skip_stale_taken_slot(false, (0x1000, 0x2000), || true, || false));
+    }
+
+    #[test]
+    fn preserves_actively_written_slot_without_checking_taken() {
+        let mut checked_taken = false;
+        let mut checked_reg = false;
+        let skip = should_skip_stale_taken_slot(
+            true,
+            (0x1000, 0x2000),
+            || {
+                checked_taken = true;
+                true
+            },
+            || {
+                checked_reg = true;
+                false
+            },
+        );
+        assert!(!skip);
+        assert!(!checked_taken);
+        assert!(!checked_reg);
+    }
+
+    #[test]
+    fn preserves_slot_when_registered_buffer_covers_range() {
+        assert!(!should_skip_stale_taken_slot(false, (0x1000, 0x2000), || true, || true));
+    }
+
+    #[test]
+    fn preserves_slot_when_range_does_not_touch_taken_without_locking_buffers() {
+        let mut checked_reg = false;
+        let skip = should_skip_stale_taken_slot(
+            false,
+            (0x1000, 0x2000),
+            || false,
+            || {
+                checked_reg = true;
+                false
+            },
+        );
+        assert!(!skip);
+        assert!(!checked_reg);
+    }
+
+    #[test]
+    fn skipped_slot_persists_across_full_all_pass_until_rewritten() {
+        let mut skipped = HashSet::new();
+        let slot = 42u32;
+
+        // Pass 1 (after a reset): untouched, watched range over taken memory
+        // with no registered buffer: skipped and remembered.
+        assert!(resolve_stale_taken_skip(
+            &mut skipped,
+            slot,
+            false,
+            Some((0x1000, 0x2000)),
+            |_, _| true,
+            |_, _| false,
+        ));
+        assert!(skipped.contains(&slot));
+
+        // Pass 2 (a full pass dropped it from `picks.slots`, so no previous
+        // watch): it stays skipped without touching the registries.
+        assert!(resolve_stale_taken_skip(
+            &mut skipped,
+            slot,
+            false,
+            None,
+            |_, _| unreachable!(),
+            |_, _| unreachable!(),
+        ));
+
+        // Pass 3 (the title writes the slot): the mark clears and it mirrors.
+        assert!(!resolve_stale_taken_skip(
+            &mut skipped,
+            slot,
+            true,
+            None,
+            |_, _| unreachable!(),
+            |_, _| unreachable!(),
+        ));
+        assert!(!skipped.contains(&slot));
+    }
 }
 
 /// Per host view heap: what each slot's buffer view reads, kept from pass to
@@ -4499,6 +4652,11 @@ impl State {
         let changes = crate::descriptor::stage::changes_in(picks.seq, seq);
         let entries = crate::descriptor::ended_in(picks.ended, ended);
         let mut slots = host.buffer_changes();
+        // The slots the title wrote, before entries, changes and the sweep
+        // add theirs ([`resolve_stale_taken_skip`]).
+        let mut written_slots = slots.clone();
+        written_slots.sort_unstable();
+        written_slots.dedup();
         let mut why = [0u64; 5];
         let all = match (picks.passes, changes, entries) {
             (1.., Some(changes), Some(entries)) => {
@@ -4555,6 +4713,27 @@ impl State {
             }
             why[4] = (slots.len() - named) as u64;
         }
+        // Slots this pass leaves alone (upstream #5071, for #3064): untouched
+        // since the last pass, their watched range now over a buffer the GPU
+        // owns, no registered buffer covering it. Worked out here, on this
+        // thread, because the decision keeps state (`Picks`'s
+        // `stale_taken_skipped`) and the lookups it makes read the registry
+        // maps; the pass itself below runs in parallel.
+        let mut stale_taken = std::collections::HashSet::new();
+        for &index in &slots {
+            let was_written = written_slots.binary_search(&index).is_ok();
+            let prev_watch = picks.slots.get(&index).map(|p| p.watch);
+            if resolve_stale_taken_skip(
+                &mut picks.stale_taken_skipped,
+                index,
+                was_written,
+                prev_watch,
+                |from, to| crate::regions::touches_taken(from as usize, to.saturating_sub(from) as usize),
+                |from, to| crate::shadow::has_registered(from, to.saturating_sub(from)),
+            ) {
+                stale_taken.insert(index);
+            }
+        }
         for (count, n) in HEAP_PASS_WHY.iter().zip(why) {
             count.fetch_add(n, Ordering::Relaxed);
         }
@@ -4568,14 +4747,21 @@ impl State {
         let look_one = |heap_ref: &crate::descriptor::Heap,
                         host_ref: &crate::descriptor::host::HostHeap,
                         index: u32,
-                        _is_swept: bool|
+                        _is_swept: bool,
+                        skip_stale_taken: bool|
          -> (Option<Picked>, bool, Option<(bool, u64, u64)>) {
             #[cfg(feature = "diagnostics")]
-            let swept = _is_swept.then(|| {
+            let swept = (_is_swept && !skip_stale_taken).then(|| {
                 (host_ref.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count())
             });
             #[cfg(not(feature = "diagnostics"))]
             let swept = None;
+            // A slot left out (upstream #5071): no mirror, so no stale window
+            // of title memory is made over memory the card holds, and nothing
+            // is picked for it this pass.
+            if skip_stale_taken {
+                return (None, false, swept);
+            }
             let handle = heap_ref.handle(index);
             let view = handle.and_then(|handle| host_ref.mirror(index, handle, true));
             let now = match (&view, handle) {
@@ -4603,14 +4789,18 @@ impl State {
             let heap_addr = std::ptr::from_ref(heap) as usize;
             let host_addr = std::ptr::from_ref(host) as usize;
             let slots_addr = slots.as_ptr() as usize;
+            // The slots this pass leaves out (`stale_taken`), read-only from
+            // the jobs, as `slots` is. It outlives `wide_run` below.
+            let stale_taken_addr = &stale_taken as *const std::collections::HashSet<u32> as usize;
             let jobs: Vec<Box<dyn FnOnce() + Send>> = (0..parts)
                 .map(|part| {
                     let start = part * CHUNK;
                     let len = (slots.len() - start).min(CHUNK);
                     let results = results.clone();
                     Box::new(move || {
-                        // SAFETY: `heap`, `host`, and `slots` remain valid and shared-readable
-                        // until `wide_run` joins every job below; slot mirroring uses striped
+                        // SAFETY: `heap`, `host`, `slots` and `stale_taken`
+                        // remain valid and shared-readable until `wide_run`
+                        // joins every job below; slot mirroring uses striped
                         // synchronization inside `HostHeap`.
                         let (heap_ref, host_ref, slice) = unsafe {
                             (
@@ -4619,10 +4809,21 @@ impl State {
                                 std::slice::from_raw_parts((slots_addr as *const u32).add(start), len),
                             )
                         };
+                        // SAFETY: as above: `stale_taken` is not written while
+                        // the jobs run.
+                        let stale_taken = unsafe { &*(stale_taken_addr as *const std::collections::HashSet<u32>) };
                         let out: Vec<_> = slice
                             .iter()
                             .enumerate()
-                            .map(|(k, &index)| look_one(heap_ref, host_ref, index, start + k >= named))
+                            .map(|(k, &index)| {
+                                look_one(
+                                    heap_ref,
+                                    host_ref,
+                                    index,
+                                    start + k >= named,
+                                    stale_taken.contains(&index),
+                                )
+                            })
                             .collect();
                         *results[part].lock().unwrap_or_else(|e| e.into_inner()) = out;
                     }) as Box<dyn FnOnce() + Send>
@@ -4666,7 +4867,7 @@ impl State {
                         tracing::error!(why, slot = index, "host device: removed while buffer views of the heap were made; one of: {last:#?}");
                         crate::host::log_removal_context();
                     }
-                    look_one(heap, host, index, n >= named)
+                    look_one(heap, host, index, n >= named, stale_taken.contains(&index))
                 })
                 .collect()
         };
