@@ -153,8 +153,58 @@ Two things this run settles:
 - **The stale-GPU-memory errors are a real bug with an upstream fix**, and the
   tester's log had them while reporting none. Ported as #30.
 
+## A device removal on AMD (RX 6700 XT, 12 GB), 34 seconds in
+
+Series X, `larp-seriesx-xbox-20261210-112652.log`. The run ends in
+`0x887A0005` - device removed, "an invalid command passed by the calling
+application" - with 9 submissions unfinished and 7 flights in the air. What the
+removal log names:
+
+```text
+device removal: the submitting thread was between submissions (9 submissions
+started and not finished), of 0 lists, for 3.3 ms; pipelines: make of
+6a1769adad478233e3c2a96b15192c02 [mesh da22b2adfd4f76d3, pixel d4f7cbbbf181e452]
+running for 93.4 ms on thread 29612, make of 54c261086749efd0c0346601b121f196
+[mesh 319ea2cfd3d294a6, pixel 05dffa358c51a83e] running for 87.3 ms ... and
+make of 84315016cd3ea9ddc9afc0d7bd07798f [mesh 5cbcffe7dfa18da4,
+pixel 909d7b7af414d9e0] running for 85.4 ms
+in the line at the removal, submission 2723 (graphics queue, fence 3372),
+list 1 (2 of 32 as they run): pipelines {"[compute 3cf39f4495b908d0]", ...
+"[layer: host ray-tracing builds]", "[layer: position copies]"}
+```
+
+Three pipelines were still being compiled at the removal, five compute
+pipelines were in flight in one list, and the log says `no debug layer messages`
+- which needs `LARP_D3D12_DEBUG=1`, and `0x887A0005` per house rules needs
+`LARP_D3D12_DRED=1` to name the command. **That is the ask for this tester's
+next run**: both variables set, a save at the point it dies, and the DRED
+breadcrumbs.
+
+What this log also carries, and what is already fixed:
+
+- The **same four compute programs** that fail to translate on a 64-lane host
+  (`a wave sum of 16-bit floats where not every lane runs` at 0x22c and 0x360,
+  `a lane mask holding lanes elsewhere read as data` at 0x13c8 and 0x1f98),
+  with two of their replacements unused because the program does not
+  translate. #32 (upstream `750aabb`) is the fix; this build predates it. A
+  64-lane host was running with four of its draws dropped every run.
+- `indirect execution: dropped` x4 - the same three signatures as every other
+  run, once each.
+
+Unproven either way: whether the removal follows from the dropped draws. The
+51-minute run on the 7900 GRE had the same refusals and no removal, so the
+correlation is weak; the DRED run is what settles it. Nothing in this log says
+the layer sent a command it should not have, and until the DRED breadcrumbs
+name one, it stays an open question rather than a diagnosed bug.
+
 ## Open questions for the next sessions
 
+- **The AMD device removal** (above): re-run with `LARP_D3D12_DRED=1` and
+  `LARP_D3D12_DEBUG=1` on, with a save at the point it dies. The removal log
+  already names three pipelines being compiled and one list's five compute
+  pipelines, which is where DRED points next.
+- **The 64-lane host's four refused programs**: #32 lands the retry, so the
+  next AMD run should show zero `does not translate` lines. Ask for one.
 - Does the audio warning follow the machine (another playback device) or the
   build? Reproduce with the diag build and, if it repeats, check what device
   the title asks for. (A run with the diag build logged no audio warning at
