@@ -46,7 +46,7 @@ processor-bound with the card waiting for lists.
 | # | Reference change | Where | Risk | Expected | Verdict |
 | --- | --- | --- | --- | --- | --- |
 | 1 | `LARP_INPLACE=1`: cache write-backs and transient releases are copied by the card from the title's memory where it lies, no processor copy and no upload memory | `inplace.rs` (531) + `heapfeed.rs` hooks + `xmem.rs` section hooks | medium-high | Its own note: the upload copy is ~14 ms/frame of title-thread time in a heavy scene | **Abort**, see below |
-| 2 | `LARP_D3D12_BACKGROUND=0`: the runtime's background shader/defrag threads are off | one call in `host.rs` | low | 30-150 ms of processor a frame in bursts, on other threads competing with the frame | **Port first** |
+| 2 | `LARP_D3D12_BACKGROUND=0`: the runtime's background shader/defrag threads are off | one call in `host.rs` | low | 30-150 ms of processor a frame in bursts, on other threads competing with the frame | **Done, #18/#22**, opt-in: the runtime answers the call only in Windows' Developer Mode |
 | 3 | `LARP_ARENA_KEEP=<MB>`: given-back arena pages stay committed instead of decommit + fresh commit | `pager.rs` | low-medium | fewer `VirtualFree`/commit round trips while streaming | **Port**, 256 MB |
 | 4 | Audio: `LARP_OPUS=lib`, decoders reused, `LARP_APU_AHEAD`, `LARP_DSP_AHEAD`, `LARP_AUDIO_MIX_UNLOCK` | `larp-formats`, `larp-hle` | medium | decode + mix off the title's frame thread | **Port audio-side only if INPLACE lands** |
 | 5 | `LARP_INFLATE=libdeflate`, `LARP_BCPACK_AVX2=1` | new `larp-deflate`, `bcpack_fast` | medium | fewer milliseconds in streaming decompression; byte-identical | Port after 2-3 |
