@@ -56,7 +56,7 @@ processor-bound with the card waiting for lists.
 | 9 | `LARP_DEFER`, `LARP_REPLAY=lean`, `LARP_EXEC_HELP` | `defer.rs` (1521) + `list.rs`/`draw.rs`/`descriptor.rs` | **high** | moves translation off the title threads and cuts lock takes, but the fork's list model (cut at waits, pooled states, sendprep) is a different design | **Abort**: no merge base, would rewrite the recording core |
 | 10 | `LARP_PATCH_CLZERO`, `LARP_INSN_RECORD`: rewrite the title's zeroing loops at first fault | `hle` code patching | **high** | small, and touches title code | Abort |
 | 11 | `LARP_VIEW_LEAKS`, `LARP_VIEW_FINISH_GUARD` | `titleviews`/finish job | medium-high | long-session memory, not frame time | Later |
-| 12 | `LARP_DRIVER_CACHE_TRIM`, `LARP_BACKBUFFER_BUDGET` | host/present | low-medium | VRAM headroom | Later |
+| 12 | `LARP_DRIVER_CACHE_TRIM`, `LARP_BACKBUFFER_BUDGET` | host/present | low-medium | VRAM headroom | Trim **ported, #35** (launcher-gated). Upstream already has the superset in PR **#5708** (`LARP_DRIVER_CACHE_QUIET`, quiet-time gating, 5 tests) - do not open a second trim PR; review/comment there. `LARP_BACKBUFFER_BUDGET` still later. |
 | 13 | `LARP_WEATHER_FIX`, vibrance postfx, DLSS-RR | ported modules | low-medium | visuals / stability, not CPU | Separate visual PRs |
 | 14 | `LARP_CARD_MARKS=lists`, shards, `HELD_LATELY`, `REGIONS_FAST`, `SPIN_YIELD`, `HOT_COUNTERS`, `DSTORAGE_SCRATCH` | — | — | the reference measured these as no gain | Skip; the fork also takes card timestamps only when profiling |
 

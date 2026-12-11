@@ -326,6 +326,18 @@ gap as well.
 - **#35 works and is not the stall.** It took 4096 MB and 1024 MB views out of
   the working set (13390 -> 11283 MB, then 12995 -> 12104 MB), minutes away
   from the 20 s gap.
+- **#35 is not upstream-ripe: upstream has a superset in PR #5708.**
+  `LARP_DRIVER_CACHE_QUIET` is the same trim (the same `drivercache.rs`
+  lineage) plus quiet-time gating - at the menu after the warm-up, or 120 s
+  into the world - with its history of the 1.2 regressions (a look each
+  minute during world entry hung the game for seconds) and five tests. It is
+  listed in the PR catalog (#4766), so a second trim PR is a duplicate and
+  #5708 is the one to review. What it and we both lack is the other
+  direction's measurement: on a 32 GB host the standby pages can be read back
+  later at the first pipeline of a kind (#3977: 6-14 s stalls, `driver_ms`
+  8.8 s), so the fork's log still needs the slowest per-creation `driver_ms`
+  after a trim before we can say the trim is free. The 20.7 s gap in this
+  session was a DirectStorage lock, not this.
 - **#38 correctly did not trim their store**: 46.1 GB of a 256 GB cap with the
   drive still roomy, which is the case #38 is meant to leave alone.
 - **No perf regression**, and none was claimed: city median 36.6-37.3 fps on
