@@ -123,7 +123,7 @@ Attach the generated `Larp\logs\larp-logs-*.zip` along with your GPU, driver ver
 
 ## Building from Source
 
-Requirements: Windows 10/11 x64, Rust (`stable`), Visual Studio 2022 C++ Build Tools, and Windows 10/11 SDK (`dxc.exe`).
+Requirements for the Windows build: Windows 10/11 x64, Rust (`stable`), Visual Studio 2022 C++ Build Tools, and Windows 10/11 SDK (`dxc.exe`). Linux users can cross-build the same Windows PE executable for Proton; see [Linux / Proton](docs/linux.md).
 
 ```powershell
 $env:RUSTUP_TOOLCHAIN = 'stable'
@@ -176,6 +176,21 @@ $env:LARP_UPSCALER  = 'dlss'
 
 See **[CONTRIBUTING.md](CONTRIBUTING.md)** for PR rules, CI checks, and how to join our triage/reviewer team.
 
+### Linux / Proton build
+
+On Linux, install `cargo-xwin`, `clang-cl`, `lld-link`, and `dxc`, then run:
+
+```bash
+./linux/build.sh --install-toolchain
+target/linux-proton/linux/run.sh /path/to/game_scarlett_master.exe
+```
+
+The build stages `target/linux-proton/` with `bin/larp.exe`, compiled
+replacement shaders, and portable Proton scripts. The scripts discover Proton,
+create its prefix before startup, and keep writable state in XDG directories;
+they do not contain machine-specific paths. See [docs/linux.md](docs/linux.md)
+for AMD/RADV and troubleshooting options.
+
 ---
 
 ## Credits, Contributors & License
@@ -195,4 +210,3 @@ Huge thanks to everyone whose PRs, debugging, DRED/RGD captures, and hardware te
 - **Fluxer Community Moderators:** **Xinsys** (`Xinsys#6772`) and **NotPecunia** (`9soqko#7988`).
 
 Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).
-
